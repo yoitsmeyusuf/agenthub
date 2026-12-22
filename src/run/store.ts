@@ -25,6 +25,17 @@ export interface RunRecord {
   eventsFile?: string;
   tokens?: { input: number; output: number };
   error?: string;
+  /** Team instance id (`<name>-<yyyymmddHHMM>`) when started with --team. */
+  team?: string;
+  /** ask_agent nesting depth (0 = started by the orchestrator). */
+  depth?: number;
+  /** runId of the run whose ask_agent call started this one. */
+  parentRun?: string;
+  /** Agents this run may call with ask_agent (from the team file). */
+  managed?: string[];
+  /** Max ask_agent depth for the team (default 2). */
+  maxDepth?: number;
+  role?: string;
 }
 
 export function newRunId(): string {

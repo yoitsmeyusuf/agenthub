@@ -14,7 +14,7 @@
 
 - All constraints of `docs/superpowers/plans/2026-12-22-agenthub.md` still hold (read-only foreign data, no keys in files/stdout, synthetic test fixtures, `AGENTHUB_*` env overrides, exit codes 0/1/2/3).
 - Channel path: `<dataDir>/teams/<claudeProjectDirName(cwd)>/<teamId>.jsonl`; `teamId = <name>-<yyyymmddHHMM>` (local time); team names match `/^[a-z0-9][a-z0-9-]{0,40}$/`.
-- Each channel line ≤ 4096 bytes (text fields truncated with `truncated: true`) and written with a single `appendFileSync` call (O_APPEND) so concurrent writers never interleave.
+- Each channel line ≤ 16384 bytes (text fields truncated with `truncated: true`) and written with a single `appendFileSync` call (O_APPEND) so concurrent writers never interleave.
 - Event text limit 4000 chars; `team_read` response ≤ 8 KB (oldest dropped first, with a `"(N older events omitted)"` line).
 - Claims are advisory, default TTL 30 min; never block a write.
 - `ask_agent`: default max depth 2; ad-hoc teams may call only read-only agents (`opencode:plan`, `agy:flash`, `agy:pro`, API types); write-capable agents only if in the team file's `managed`; child timeout default 5 min, max 25.
@@ -79,7 +79,7 @@ export function readEvents(cwd: string, teamId: string, sinceId?: string): TeamE
 export function teamState(cwd: string, teamId: string, now?: number): TeamState;
 export function previousDone(cwd: string, name: string, excludeTeamId: string, max?: number): string[];
 export function findTeamOfRun(runId: string): { cwd: string; teamId: string } | undefined; // via runs.jsonl `team` field
-export function serializeEvent(e: TeamEvent): string; // one line incl. trailing \n, ≤ 4096 bytes
+export function serializeEvent(e: TeamEvent): string; // one line incl. trailing \n, ≤ 16384 bytes
 ```
 - Event `id` = `ev_` + ts base36 + 4 random base36 chars; ids sort by time.
 - `resolveTeam`: invalid name → throw `invalid team name`; `teamId` given → must exist; else latest instance of `name` in this project with activity in the last 6 h and at least one member without `left` → reuse; else create (`forceNew` always creates).
