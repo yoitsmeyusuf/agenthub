@@ -1,0 +1,79 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import type { AgentDef } from '../agents/registry.js';
+import { runsFile } from '../paths.js';
+
+export type RunStatus = 'running' | 'succeeded' | 'failed' | 'rejected';
+
+export interface RunRecord {
+  runId: string;
+  ts: number;
+  cwd: string;
+  agent: string;
+  agentType: AgentDef['type'];
+  parentClaudeSession?: string;
+  parentLink: 'exact' | 'inferred' | 'none';
+  task: string;
+  status: RunStatus;
+  exitCode?: number;
+  endedAt?: number;
+  childSource?: 'opencode' | 'agy';
+  childSessionId?: string;
+  continueOf?: string;
+  outputFile?: string;
+  eventsFile?: string;
+  tokens?: { input: number; output: number };
+  error?: string;
+}
+
+export function newRunId(): string {
+  const d = new Date();
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mi = String(d.getUTCMinutes()).padStart(2, '0');
+  const ss = String(d.getUTCSeconds()).padStart(2, '0');
+  const random = Math.random().toString(36).slice(2, 6).padEnd(4, '0').slice(0, 4);
+  return `run_${yyyy}${mm}${dd}${hh}${mi}${ss}${random}`;
+}
+
+export function appendRun(r: RunRecord): void {
+  const file = runsFile();
+  mkdirSync(dirname(file), { recursive: true });
+  appendFileSync(file, JSON.stringify(r) + '\n', { encoding: 'utf8', mode: 0o600 });
+}
+
+export function readRuns(): RunRecord[] {
+  const file = runsFile();
+  if (!existsSync(file)) return [];
+  const latest = new Map<string, RunRecord>();
+  for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const r = JSON.parse(line) as RunRecord;
+      if (r && typeof r.runId === 'string') latest.set(r.runId, r);
+    } catch {
+      // Keep the append-only store resilient to malformed lines.
+    }
+  }
+  return [...latest.values()];
+}
+
+export function countRuns(
+  agent: AgentDef,
+  parentClaudeSession: string | undefined,
+  now: number,
+): { session: number; day: number } {
+  const records = readRuns();
+  const matches = (r: RunRecord) =>
+    r.status !== 'rejected' &&
+    (r.agent === agent.name || (agent.group !== undefined && r.agent === agent.group));
+
+  const dayRecords = records.filter(matches).filter((r) => now - r.ts <= 24 * 60 * 60 * 1000);
+  const sessionRecords = parentClaudeSession
+    ? records.filter(matches).filter((r) => r.parentClaudeSession === parentClaudeSession)
+    : [];
+
+  return { session: sessionRecords.length, day: dayRecords.length };
+}

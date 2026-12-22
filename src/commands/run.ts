@@ -1,0 +1,37 @@
+import type { Command } from 'commander';
+import { runAgent, startBackground, type RunOptions } from '../run/run.js';
+import { registerStatusCommand } from './status.js';
+import { registerResultCommand } from './result.js';
+
+export function registerRunCommands(program: Command): void {
+  program
+    .command('run')
+    .argument('<agent>', 'agent name')
+    .argument('<task>', 'task')
+    .option('--read-only', 'force read-only mode')
+    .option('--continue <runId>', 'continue a previous run')
+    .option('--bg', 'run in background')
+    .option('--file <file...>', 'append file contents', (value: string, previous: string[] = []) => [...previous, value])
+    .option('--timeout <ms>', 'timeout in milliseconds')
+    .option('--_runId <runId>', 'internal background run id', '')
+    .action(async (agentName: string, task: string, opts: any) => {
+      const options: RunOptions = {
+        agent: agentName,
+        task,
+        cwd: process.cwd(),
+        readOnly: opts.readOnly,
+        continueOf: opts.continue,
+        background: opts.bg,
+        files: opts.file,
+        timeoutMs: opts.timeout ? Number(opts.timeout) : undefined,
+      };
+      const result = opts.bg && !opts._runId
+        ? startBackground(options)
+        : await runAgent({ ...options, runId: opts._runId || undefined });
+      process.stdout.write(result.output.endsWith('\n') ? result.output : result.output + '\n');
+      process.exitCode = result.exitCode;
+    });
+
+  registerStatusCommand(program);
+  registerResultCommand(program);
+}
