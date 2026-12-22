@@ -120,6 +120,7 @@ function readConversation(
   const sid = sessionId('agy', nativeId);
   const items: Array<{ idx: number; event: AgentEvent }> = [];
   let project = '';
+  let workspaceUri = '';
   let firstTitleString = '';
   let minTs: number | undefined;
   let maxTs: number | undefined;
@@ -146,6 +147,16 @@ function readConversation(
 
     const filtered = [...meta.strings, ...payload.strings].filter((s) => !isOpaqueId(s));
 
+    // agy records its workspace as a file:// URI; that beats any plain directory
+    // string (plain ones are often tool paths like ~/.gemini/skills).
+    if (!workspaceUri) {
+      for (const s of filtered) {
+        if (s.startsWith('file:///')) {
+          const dir = decodeURIComponent(s.slice('file://'.length)).replace(/\/+$/, '');
+          if (isExistingDir(dir)) { workspaceUri = dir; break; }
+        }
+      }
+    }
     if (!project) {
       for (const s of filtered) {
         if (isExistingDir(s)) {
@@ -202,7 +213,7 @@ function readConversation(
     source: 'agy',
     nativeId,
     linkKind: 'none',
-    project,
+    project: workspaceUri || project,
     title: firstTitleString ? summarize(firstTitleString) : nativeId,
     startedAt: minTs ?? fileBirthMs,
     endedAt: maxTs ?? fileMtimeMs,

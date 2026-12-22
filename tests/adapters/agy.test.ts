@@ -156,6 +156,23 @@ describe('agyAdapter', () => {
     expect(events[1]!.body).not.toContain('a1b2c3d4e5f60718293a4b5c6d7e8f90');
   });
 
+  it('prefers the file:// workspace URI over plain directory strings', async () => {
+    const root = makeTempDir();
+    const workspace = makeTempDir();
+    const toolDir = makeTempDir();
+    const db = new DatabaseSync(join(root, 'conv-ws.db'));
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type TEXT, status TEXT, metadata BLOB, step_payload BLOB);');
+    const payload = new Uint8Array([
+      ...encodeFieldString(1, toolDir),
+      ...encodeFieldString(2, 'file://' + workspace),
+      ...encodeFieldString(3, 'task text for workspace'),
+    ]);
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)').run(0, '14', '3', new Uint8Array(), payload);
+    db.close();
+    const [s] = await agyAdapter(root).listSessions({});
+    expect(s!.project).toBe(workspace);
+  });
+
   it('missing root returns empty without warnings', async () => {
     const missing = join(tmpdir(), `agenthub-missing-agy-${Date.now()}-${Math.random()}`);
     const adapter = agyAdapter(missing);

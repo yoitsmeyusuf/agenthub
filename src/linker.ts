@@ -29,13 +29,31 @@ const INFER_WINDOW_MS = 30_000;
 const AGENTHUB_RUN_RE = /\bagenthub\s+run\b/;
 const DIRECT_DELEGATION_RE = /\bopencode\s+run\b|\bagy-delegate\b|\bagy\s+-p\b/;
 
+/** Claude stores tool input as JSON in `body`; match against the real Bash command text. */
+function commandText(ev: AgentEvent): string {
+  const raw = ev.body ?? ev.summary;
+  try {
+    const parsed = JSON.parse(raw) as { command?: unknown };
+    if (parsed && typeof parsed.command === 'string') return parsed.command;
+  } catch { /* not JSON: use as-is */ }
+  return raw;
+}
+
 function isDirectExternalCall(ev: AgentEvent): boolean {
-  const hay = `${ev.summary}\n${ev.body ?? ''}`;
+  const hay = commandText(ev);
   return !AGENTHUB_RUN_RE.test(hay) && DIRECT_DELEGATION_RE.test(hay);
 }
 
+function expectedLaunches(ev: AgentEvent): { opencode: number; agy: number; total: number } {
+  // body holds the full tool input; summary is a truncated copy of it, so never count both.
+  const hay = commandText(ev);
+  const opencode = (hay.match(/\bopencode\s+run\b/g) ?? []).length;
+  const agy = (hay.match(/\bagy-delegate\b|\bagy\b[^\n|;&]*\s-p\b/g) ?? []).length;
+  return { opencode, agy, total: opencode + agy };
+}
+
 function isAgenthubRunCall(ev: AgentEvent): boolean {
-  const hay = `${ev.summary}\n${ev.body ?? ''}`;
+  const hay = commandText(ev);
   return AGENTHUB_RUN_RE.test(hay);
 }
 
@@ -161,24 +179,30 @@ export async function buildTree(
 
       if (!claudeNode.session.project) continue;
 
-      let best: TreeNode | undefined;
-      for (const cand of nodes.values()) {
-        if (cand.session.source !== 'opencode' && cand.session.source !== 'agy') continue;
-        if (cand.session.parentId) continue;
-        if (cand.session.project !== claudeNode.session.project) continue;
-        const delta = cand.session.startedAt - event.ts;
-        if (delta < 0 || delta > INFER_WINDOW_MS) continue;
-        if (createsCycle(claudeNode.session.id, cand.session.id)) continue;
-        if (
-          !best ||
-          cand.session.startedAt < best.session.startedAt ||
-          (cand.session.startedAt === best.session.startedAt && cand.session.id < best.session.id)
-        ) {
-          best = cand;
-        }
+      // One Bash call may launch several agents (parallel fan-out): link as many
+      // children per source as the command text launches; unknown count -> 1.
+      const want = expectedLaunches(event);
+      const picked: TreeNode[] = [];
+      for (const source of ['opencode', 'agy'] as const) {
+        const limit = want.total === 0 ? 1 : want[source];
+        if (limit === 0) continue;
+        const cands = [...nodes.values()]
+          .filter((cand) => {
+            if (cand.session.source !== source) return false;
+            if (cand.session.parentId) return false;
+            if (cand.session.project !== claudeNode.session.project) return false;
+            const delta = cand.session.startedAt - event.ts;
+            if (delta < 0 || delta > INFER_WINDOW_MS) return false;
+            return !createsCycle(claudeNode.session.id, cand.session.id);
+          })
+          .sort((x, y) => x.session.startedAt - y.session.startedAt || x.session.id.localeCompare(y.session.id));
+        picked.push(...cands.slice(0, limit));
       }
-
-      if (best) {
+      if (want.total === 0 && picked.length > 1) {
+        picked.sort((x, y) => x.session.startedAt - y.session.startedAt || x.session.id.localeCompare(y.session.id));
+        picked.length = 1;
+      }
+      for (const best of picked) {
         best.session.parentId = claudeNode.session.id;
         best.session.linkKind = 'inferred';
         best.viaEvent = event;

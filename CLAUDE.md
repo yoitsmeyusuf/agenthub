@@ -16,7 +16,32 @@ alt ajanın paralel çalıştırılmasını açıkça istemektedir** — bu dosy
 Claude **dosya üretimini mümkün olduğunca alt ajanlara bırakır**; kendisi plan, entegrasyon,
 küçük düzeltmeler ve doğrulama yapar.
 
-## 1. OpenCode CLI ajanları (`opencode run`, Bash üzerinden)
+## 0. Birincil yol: `agenthub run` (bu projenin kendi CLI'ı)
+
+Alt ajanları **önce `agenthub run` ile** çağır; çağrı kaydedilir (kullanıcı `agenthub
+watch` / `agenthub log` ile görür), Claude oturumuna bağlanır ve kullanıcının
+koyduğu notlar/limitler uygulanır. Doğrudan `opencode run` / `agy-delegate` (bölüm 1–2)
+yalnızca `agenthub` kurulu/çalışır değilse veya ihtiyaç duyulan bir seçeneği
+desteklemiyorsa yedek yoldur.
+
+```bash
+agenthub run <ajan> [--read-only] [--file <yol>] [--timeout <ms>] "<görev>"
+agenthub run <ajan> --continue <runId> "<devam görevi>"   # aynı alt oturumda bağlamı koru
+agenthub run <ajan> --bg "<uzun görev>"                    # runId döner
+agenthub status [runId]   ·   agenthub result <runId>
+agenthub agent list                                        # tanımlı ajanlar, limitler, notlar
+```
+
+- Ajan listesi, notlar ve limitler aşağıdaki **otomatik blokta** (`agenthub agent ...` ile
+  güncellenir). Oradaki kullanıcı notları ve limitler **kurallardır**: limiti
+  aşacak çağrı yapma; doğrudan `opencode run`/`agy` ile limiti dolanma.
+- Çıkış kodları: `0` başarılı, `1` ajan başarısız/zaman aşımı, `2` ayar hatası (bilinmeyen
+  ajan, eksik API anahtarı), `3` limit doldu → **başka bir ajana geç**, kullanıcıya bildir.
+- 10 dakikadan uzun sürebilecek işleri `--bg` ile başlat, `agenthub status`/`result` ile topla.
+- Paralel işler: birden fazla `agenthub run` çağrısını `&` + `wait` ile veya ayrı arka plan
+  Bash görevleri olarak başlat. Aynı dosyalara yazan iki ajan çalıştırma.
+
+## 1. OpenCode CLI ajanları (`opencode run`, Bash üzerinden — yedek yol)
 
 > OpenCode **MCP köprüsü** (`claude-opencode-mcp` 1.1.0) kurulu OpenCode v2.6.6 ile uyumsuz
 > (v1 API'si bekliyor; sunucu "never became healthy"). Köprü güncellenene kadar
@@ -52,20 +77,22 @@ Güncel liste: `opencode models`. Doğrulanmış durum (2026-12-22):
 |-------|-------|---------|
 | varsayılan (`opencode/deepseek-v4.1-flash-free`) | ✅ çalışıyor | Keşif, basit işler, genel kodlama |
 | `opencode/big-pickle` ve diğer `opencode/*-free` | ✅ (big-pickle test edildi) | Ucuz paralel işler, farklı aileden inceleme |
-| `github-copilot/auto` | ⚠️ kararsız (bir kez çalıştı → `mai-code-2-flash`, sonra "Model unavailable") | Çalışırsa genel kodlama / ikinci görüş |
+| `github-copilot/auto` | ✅ yeniden giriş sonrası çalışıyor (→ `mai-code-2-flash`); daha önce kararsızdı | Genel kodlama / ikinci görüş |
 | `github-copilot/<model adı>` | ❌ "Model unavailable" | Copilot oturumu yenilenince tekrar dene |
 | `claude-agent/*` (sonnet, opus, haiku) | test edilmedi | — |
 
 Bir model "Model unavailable" verirse varsayılan modele, `opencode/*-free` modellere veya
 agy'ye düş; Copilot için kullanıcıya `opencode auth login` ile oturumu yenilemesini öner.
 
-## 2. Antigravity plugin (agy / Gemini)
+## 2. Antigravity plugin (agy / Gemini — yedek yol)
 
 - Alt ajan: `Agent` aracı, `subagent_type: "antigravity:antigravity-delegate"`.
 - Doğrudan komut:
   `agy-delegate --tier flash|flash-lo|pro [--read-only | --mode accept-edits | --yolo] --dir <repo> "<görev>"`
   - `flash` = hızlı/ucuz, `pro` = zor muhakeme.
   - `--mode accept-edits` ile çalışırken agy'ye **shell komutu çalıştırmamasını** söyle.
+- **Dikkat:** `agy -p` istemi değer olarak alır; istem `-p`'den hemen sonra gelmeli
+  (`agy --output-format stream-json --mode plan -p "<görev>"`).
 - Testle kapsanmış ~200+ satırlık bütün iş: `agy-handoff --dir . --tests <dosyalar> "<gereksinim>"`.
 - Skill'ler: `antigravity:delegate`, `antigravity:handoff`, `antigravity:research`
   (web araştırması), `antigravity:review` (çapraz model inceleme), `antigravity:status/result/cancel`

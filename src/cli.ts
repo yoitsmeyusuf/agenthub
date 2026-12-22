@@ -3,6 +3,11 @@ import { Command } from 'commander';
 import { createRequire } from 'node:module';
 import { registerAgentCommands } from './commands/agent.js';
 import { registerRunCommands } from './commands/run.js';
+import { registerShowCommand } from './commands/show.js';
+import { registerLogCommand } from './commands/log.js';
+import { registerWatchCommand } from './commands/watch.js';
+import { registerTmuxCommand } from './commands/tmux.js';
+import { registerSyncCommand } from './commands/sync.js';
 
 const pkg = createRequire(import.meta.url)('../package.json') as { version: string };
 
@@ -14,6 +19,11 @@ export function buildProgram(): Command {
     .version(pkg.version);
   registerAgentCommands(program);
   registerRunCommands(program);
+  registerShowCommand(program);
+  registerLogCommand(program);
+  registerWatchCommand(program);
+  registerSyncCommand(program);
+  registerTmuxCommand(program);
   return program;
 }
 

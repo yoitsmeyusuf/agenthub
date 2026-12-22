@@ -42,6 +42,36 @@ function eventsFrom(map: Record<string, AgentEvent[]>): (id: string) => Promise<
 }
 
 describe('buildTree', () => {
+  it('reads the Bash command out of JSON-encoded tool input (newline before agy-delegate)', async () => {
+    const claude = makeSession('claude', 'c1', { startedAt: 90_000 });
+    const kid = makeSession('agy', 'a1', { startedAt: 104_000 });
+    const ev = makeEvent(claude.id, 'claude', {
+      summary: 'Bash: echo prep',
+      body: JSON.stringify({ command: 'echo prep\nagy-delegate --tier pro - < t8.txt', description: 'x' }, null, 2),
+    });
+    const roots = await buildTree([claude, kid], eventsFrom({ [claude.id]: [ev] }));
+    expect(roots.find((r) => r.session.id === claude.id)!.children.map((c) => c.session.nativeId)).toEqual(['a1']);
+  });
+
+  it('links every child of one Bash fan-out call (2 opencode + 2 agy)', async () => {
+    const claude = makeSession('claude', 'c1', { startedAt: 90_000 });
+    const kids = [
+      makeSession('opencode', 'o1', { startedAt: 101_000 }),
+      makeSession('opencode', 'o2', { startedAt: 102_000 }),
+      makeSession('agy', 'a1', { startedAt: 103_000 }),
+      makeSession('agy', 'a2', { startedAt: 104_000 }),
+      makeSession('opencode', 'o3', { startedAt: 105_000 }),
+    ];
+    const ev = makeEvent(claude.id, 'claude', {
+      summary: 'Bash: opencode run --agent build "a" & opencode run --agent build "b" &',
+      body: 'opencode run x & opencode run y & agy-delegate --tier flash - < t4 & agy-delegate --tier flash - < t5 & wait',
+    });
+    const roots = await buildTree([claude, ...kids], eventsFrom({ [claude.id]: [ev] }));
+    const root = roots.find((r) => r.session.id === claude.id)!;
+    expect(root.children.map((c) => c.session.nativeId).sort()).toEqual(['a1', 'a2', 'o1', 'o2']);
+    expect(roots.some((r) => r.session.nativeId === 'o3')).toBe(true);
+  });
+
   it('links run-linked opencode and agy children under api delegation nodes', async () => {
     const claude = makeSession('claude', 'c1', { startedAt: 100_000 });
     const apiOc = makeSession('api', 'run_1', {
@@ -131,7 +161,7 @@ describe('buildTree', () => {
 
   it('links candidate at exact +30000ms boundary', async () => {
     const claude = makeSession('claude', 'c1', { startedAt: 90_000 });
-    const bashEvent = makeEvent(claude.id, 'claude', { ts: 100_000 });
+    const bashEvent = makeEvent(claude.id, 'claude', { ts: 100_000, summary: 'Bash: agy-delegate --tier flash "check"' });
     const atBoundary = makeSession('agy', 'conv_30s', { startedAt: 130_000 });
 
     const tree = await buildTree(
