@@ -136,3 +136,19 @@ agy'ye düş; Copilot için kullanıcıya `opencode auth login` ile oturumu yeni
   daraltıp yeniden ver veya diğer yürütücüye (OpenCode ↔ agy) devret.
 - Commit/push yalnızca kullanıcı isterse.
 - Sır içeren dosyaları (.env, kimlik bilgileri) ajanlara gönderme.
+
+## agenthub ajanları (otomatik)
+
+<!-- agenthub:agents:start -->
+Bu bölüm otomatik üretilir (`agenthub agent ...` ile düzenle, elle değiştirme).
+
+| Ajan | Tip | Ne için | Limit |
+|------|-----|---------|-------|
+| opencode:plan | opencode | OpenCode read-only planning & analysis | - |
+| opencode:build | opencode | OpenCode coding & file editing | - |
+| agy:flash | agy | agy fast read-only research & review | - |
+| agy:pro | agy | agy deep read-only reasoning & analysis | - |
+| agy:edit | agy | agy file editing agent | - |
+
+Çağrı: `agenthub run <ajan> [--read-only] [--bg] "<görev>"`
+<!-- agenthub:agents:end -->

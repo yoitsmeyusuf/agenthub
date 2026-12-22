@@ -33,7 +33,10 @@ export function buildAgyArgs(
   const model = process.env[envKey];
   if (model) args.push('--model', model);
   if (opts.continueOf) args.push('--conversation', opts.continueOf);
-  args.push('-p', mode === 'accept-edits' ? `Edit files only; do not run shell commands. ${task}` : task);
+  const prompt = mode === 'accept-edits'
+    ? `Edit files only; do not run shell commands. ${task}`
+    : `Use only file read/search tools; do not run shell commands. ${task}`;
+  args.push('-p', prompt);
   return args;
 }
 

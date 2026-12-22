@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { AgentDef } from '../agents/registry.js';
+import { loadAgents } from '../agents/registry.js';
 import { runsFile } from '../paths.js';
 
 export type RunStatus = 'running' | 'succeeded' | 'failed' | 'rejected';
@@ -51,8 +52,12 @@ export function readRuns(): RunRecord[] {
   for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
     if (!line.trim()) continue;
     try {
-      const r = JSON.parse(line) as RunRecord;
-      if (r && typeof r.runId === 'string') latest.set(r.runId, r);
+      const r = JSON.parse(line) as Partial<RunRecord>;
+      if (!r || typeof r.runId !== 'string' || typeof r.agent !== 'string' || typeof r.task !== 'string' || typeof r.cwd !== 'string' || typeof r.ts !== 'number' || !Number.isFinite(r.ts)) {
+        continue;
+      }
+      if (typeof r.status !== 'string') continue;
+      latest.set(r.runId, r as RunRecord);
     } catch {
       // Keep the append-only store resilient to malformed lines.
     }
@@ -64,11 +69,26 @@ export function countRuns(
   agent: AgentDef,
   parentClaudeSession: string | undefined,
   now: number,
+  siblingNames?: Set<string>,
 ): { session: number; day: number } {
   const records = readRuns();
+  const names = siblingNames ?? (() => {
+    const set = new Set<string>([agent.name]);
+    if (agent.group) {
+      set.add(agent.group);
+      try {
+        for (const a of loadAgents()) {
+          if (a.name === agent.name || a.group === agent.group) set.add(a.name);
+        }
+      } catch {
+        // ignore registry load issues; fall back to name/group match
+      }
+    }
+    return set;
+  })();
   const matches = (r: RunRecord) =>
     r.status !== 'rejected' &&
-    (r.agent === agent.name || (agent.group !== undefined && r.agent === agent.group));
+    (names.has(r.agent) || (agent.group !== undefined && r.agent === agent.group));
 
   const dayRecords = records.filter(matches).filter((r) => now - r.ts <= 24 * 60 * 60 * 1000);
   const sessionRecords = parentClaudeSession

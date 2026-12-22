@@ -158,7 +158,7 @@ describe('runAgent', () => {
     const args = calls[0]!.args;
     expect(args.slice(0, 4)).toEqual(['--output-format', 'stream-json', '--mode', 'plan']);
     expect(args[args.length - 2]).toBe('-p');
-    expect(args[args.length - 1]).toBe('Review code');
+    expect(args[args.length - 1]).toBe('Use only file read/search tools; do not run shell commands. Review code');
   });
 
   it('opencode fake stdout split mid-line yields Hello world, summed tokens and childSessionId', async () => {
@@ -249,6 +249,93 @@ describe('runAgent', () => {
       { spawn },
     );
     expect(third.exitCode).toBe(0);
+  });
+
+  it('rejects invalid caller-supplied runId and writes nothing', async () => {
+    const calls: SpawnCall[] = [];
+    const result = await runAgent(
+      { agent: 'opencode:plan', task: 'hi', cwd: '/tmp/project', readOnly: true, runId: '../bad' },
+      { spawn: fakeSpawn([opencodeText('hi')], calls) },
+    );
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toBe('invalid run id "../bad"');
+    expect(calls).toHaveLength(0);
+    expect(existsSync(join(data, 'runs.jsonl'))).toBe(false);
+  });
+
+  it('background worker path records failed run and exit 2 when API key missing', async () => {
+    saveAgent({
+      name: 'test-api', type: 'openai-compatible', description: 'test API',
+      baseUrl: 'https://example.test/v1', model: 'm1', apiKeyEnv: 'TEST_API_KEY',
+      notes: [], limits: {},
+    });
+    delete process.env.TEST_API_KEY;
+    const runId = 'run_bgworker1234';
+    const result = await runAgent(
+      { agent: 'test-api', task: 'Ping', cwd: '/tmp/project', runId },
+      { fetch: (async () => { throw new Error('should not fetch'); }) as unknown as typeof fetch },
+    );
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain('missing key: TEST_API_KEY');
+    const runs = readRuns();
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({ runId, status: 'failed', exitCode: 2, error: 'missing key: TEST_API_KEY' });
+  });
+
+  it('agy run with no result event fails and surfaces stderr', async () => {
+    const calls: SpawnCall[] = [];
+    const stderrOnly = fakeSpawn([], calls);
+    // custom spawn that emits stderr and closes
+    const spawn = ((command: string, args: string[]) => {
+      calls.push({ command, args });
+      const child = new EventEmitter() as any;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.unref = () => {};
+      child.kill = () => true;
+      setImmediate(() => {
+        child.stderr.write('no output produced ... permission denied\n');
+        child.stderr.end();
+        child.stdout.end();
+        setImmediate(() => child.emit('close', 0));
+      });
+      return child;
+    }) as unknown as typeof import('node:child_process').spawn;
+    const result = await runAgent(
+      { agent: 'agy:flash', task: 'Check', cwd: '/tmp/project', readOnly: true },
+      { spawn },
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain('permission denied');
+    const final = readRuns().find((r) => r.runId === result.runId)!;
+    expect(final.status).toBe('failed');
+    expect(final.exitCode).toBe(1);
+  });
+
+  it('agy run with empty result response fails', async () => {
+    const calls: SpawnCall[] = [];
+    const spawn = ((command: string, args: string[]) => {
+      calls.push({ command, args });
+      const child = new EventEmitter() as any;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.unref = () => {};
+      child.kill = () => true;
+      setImmediate(() => {
+        child.stdout.write(JSON.stringify({ type: 'init', conversation_id: 'conv_x' }) + '\n');
+        child.stdout.write(JSON.stringify({ type: 'result', event: 'result', status: 'SUCCESS', result: { status: 'SUCCESS', response: '' } }) + '\n');
+        child.stdout.end();
+        setImmediate(() => child.emit('close', 0));
+      });
+      return child;
+    }) as unknown as typeof import('node:child_process').spawn;
+    const result = await runAgent(
+      { agent: 'agy:flash', task: 'Check', cwd: '/tmp/project', readOnly: true },
+      { spawn },
+    );
+    expect(result.exitCode).toBe(1);
+    const final = readRuns().find((r) => r.runId === result.runId)!;
+    expect(final.status).toBe('failed');
   });
 
   it('timeout kills child, fails with error timeout and exits 1', async () => {

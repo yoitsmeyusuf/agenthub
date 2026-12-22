@@ -94,4 +94,54 @@ describe('OpenCode adapter', () => {
     expect(await adapter.listSessions({})).toEqual([]);
     expect(adapter.warnings).toHaveLength(1);
   });
+
+  it('watch seeds existing rows and emits only new events once', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agenthub-opencode-watch-'));
+    dirs.push(dir);
+    const path = join(dir, 'opencode.db');
+    const db = new DatabaseSync(path);
+    db.exec(`
+      CREATE TABLE session_v2 (
+        id TEXT, parent_id TEXT, directory TEXT, title TEXT, slug TEXT,
+        agent TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER,
+        cost REAL, time_created INTEGER, time_updated INTEGER
+      );
+      CREATE TABLE session_message (
+        session_id TEXT, type TEXT, seq INTEGER, data TEXT, time_created INTEGER
+      );
+      CREATE TABLE session_part (
+        message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+        call_id TEXT, data TEXT, time_created INTEGER
+      );
+    `);
+    // pre-existing row
+    db.prepare(`INSERT INTO session_v2 (id,parent_id,directory,title,slug,agent,model,tokens_input,tokens_output,cost,time_created,time_updated)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run('ses_old', null, '/tmp/project', 'Old', 'old', 'plan', null, 0, 0, 0, 1000, 1000);
+    db.prepare(`INSERT INTO session_message (session_id,type,seq,data,time_created) VALUES (?,?,?,?,?)`)
+      .run('ses_old', 'user', 1, JSON.stringify({ text: 'old msg' }), 1000);
+
+    const adapter = opencodeAdapter(path);
+    const seen: string[] = [];
+    const stop = adapter.watch({}, (e) => seen.push(`${e.sessionId}:${e.kind}:${e.summary}`), 20);
+    await new Promise((r) => setTimeout(r, 80));
+    // existing rows must NOT be emitted
+    expect(seen).toEqual([]);
+
+    // insert a new session after watch started
+    db.prepare(`INSERT INTO session_v2 (id,parent_id,directory,title,slug,agent,model,tokens_input,tokens_output,cost,time_created,time_updated)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run('ses_new', null, '/tmp/project', 'New', 'new', 'plan', null, 0, 0, 0, 2000, 2000);
+    db.prepare(`INSERT INTO session_message (session_id,type,seq,data,time_created) VALUES (?,?,?,?,?)`)
+      .run('ses_new', 'user', 1, JSON.stringify({ text: 'new msg' }), 2000);
+
+    await new Promise((r) => setTimeout(r, 120));
+    // update again to trigger another poll that would see same row
+    db.prepare(`UPDATE session_v2 SET time_updated=? WHERE id=?`).run(3000, 'ses_new');
+    await new Promise((r) => setTimeout(r, 120));
+    stop();
+    db.close();
+
+    const newEvents = seen.filter((s) => s.includes('ses_new') && s.includes('new msg'));
+    expect(newEvents.length).toBe(1);
+    expect(seen.filter((s) => s.includes('ses_old'))).toEqual([]);
+  });
 });

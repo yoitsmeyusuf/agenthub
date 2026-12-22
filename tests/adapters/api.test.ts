@@ -23,4 +23,31 @@ describe('api adapter', () => {
     expect(sessions).toHaveLength(1);
     expect(sessions[0]).toMatchObject({ id: 'api:run_abc', parentId: 'claude:abc', linkKind: 'exact' });
   });
+
+  it('watch emits each event once even when other runs change', async () => {
+    const { mkdirSync, writeFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const dir = join(data, 'runs', 'run_watch1');
+    mkdirSync(dir, { recursive: true });
+    const eventsFile = join(dir, 'events.jsonl');
+    writeFileSync(eventsFile, JSON.stringify({ type: 'text', ts: 1001, text: 'hello' }) + '\n', 'utf8');
+    appendRun({ runId: 'run_watch1', ts: 1000, cwd: '/tmp/project', agent: 'qwen', agentType: 'openai-compatible', parentLink: 'none', task: 'Hello', status: 'running', eventsFile });
+
+    const adapter = apiAdapter();
+    const seen: string[] = [];
+    const stop = adapter.watch({}, (e) => seen.push(`${e.sessionId}:${e.kind}:${e.summary}`), 20);
+    await new Promise((r) => setTimeout(r, 80));
+    const countAfterFirst = seen.length;
+    expect(countAfterFirst).toBeGreaterThan(0);
+
+    // another run changes (new run appended) - should NOT re-emit run_watch1 events
+    appendRun({ runId: 'run_other', ts: 2000, cwd: '/tmp/project', agent: 'qwen', agentType: 'openai-compatible', parentLink: 'none', task: 'Other', status: 'running' });
+    await new Promise((r) => setTimeout(r, 80));
+    stop();
+
+    const run1Events = seen.filter((s) => s.startsWith('api:run_watch1:'));
+    // each original run_watch1 event emitted exactly once
+    const unique = new Set(run1Events);
+    expect(run1Events.length).toBe(unique.size);
+  });
 });

@@ -86,17 +86,18 @@ export function apiAdapter(): Adapter {
 
   function watch(f: SessionFilter, cb: (e: AgentEvent, s: Session) => void, intervalMs = 1000): () => void {
     let stopped = false;
-    let seen = '';
+    const emitted = new Map<string, number>(); // sessionId -> next index to emit
+
     const poll = () => {
       if (stopped) return;
       void (async () => {
         const sessions = await listSessions(f);
         for (const s of sessions) {
           const events = await readEvents(s.id);
-          const sig = `${s.id}:${s.endedAt ?? ''}:${events.length}`;
-          if (sig !== seen) {
-            seen = sig;
-            for (const event of events) cb(event, s);
+          const start = emitted.get(s.id) ?? 0;
+          if (events.length > start) {
+            for (let i = start; i < events.length; i++) cb(events[i]!, s);
+            emitted.set(s.id, events.length);
           }
         }
       })();

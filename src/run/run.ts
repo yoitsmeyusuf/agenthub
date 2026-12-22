@@ -102,6 +102,9 @@ interface ChildResult {
   timedOut: boolean;
   childSessionId?: string;
   tokens?: { input: number; output: number };
+  sawResult?: boolean;
+  rawText?: string;
+  parsedResponse?: string;
 }
 
 function runChild(
@@ -119,9 +122,11 @@ function runChild(
     let stdout = '';
     let stderr = '';
     let parsedOutput = '';
+    let parsedResponse: string | undefined;
     let pending = '';
     let timedOut = false;
     let failed = false;
+    let sawResult = false;
     let childSessionId: string | undefined;
     let tokens: { input: number; output: number } | undefined;
 
@@ -150,9 +155,13 @@ function runChild(
         } else {
           childSessionId ??= findConversationId(x);
           if (x.event === 'result') {
+            sawResult = true;
             const result = x.result as Record<string, unknown> | undefined;
             if (result) {
-              if (typeof result.response === 'string') parsedOutput = result.response;
+              if (typeof result.response === 'string') {
+                parsedOutput = result.response;
+                parsedResponse = result.response;
+              }
               const usage = result.usage as Record<string, unknown> | undefined;
               if (usage) {
                 tokens = { input: Number(usage.input_tokens ?? 0), output: Number(usage.output_tokens ?? 0) };
@@ -177,7 +186,7 @@ function runChild(
       timedOut = true;
       try { child.kill('SIGKILL'); } catch {}
       flushPending();
-      resolve({ output: parsedOutput || stderr || stdout || 'timeout', exitCode: 1, timedOut: true, childSessionId, tokens });
+      resolve({ output: parsedOutput || stderr || stdout || 'timeout', exitCode: 1, timedOut: true, childSessionId, tokens, sawResult, rawText: stderr || stdout, parsedResponse });
     }, timeoutMs);
 
     child.stdout?.on('data', (chunk: Buffer | string) => {
@@ -191,7 +200,7 @@ function runChild(
     child.on('error', (err) => {
       clearTimeout(timer);
       flushPending();
-      resolve({ output: err.message || stderr, exitCode: 1, timedOut: false });
+      resolve({ output: err.message || stderr, exitCode: 1, timedOut: false, sawResult, rawText: stderr || stdout, parsedResponse });
     });
     child.on('close', (code) => {
       clearTimeout(timer);
@@ -202,6 +211,9 @@ function runChild(
         timedOut,
         childSessionId,
         tokens,
+        sawResult,
+        rawText: stderr || stdout,
+        parsedResponse,
       });
     });
   });
@@ -287,6 +299,8 @@ export function startBackground(
   return { runId, exitCode: 0, output: runId };
 }
 
+const RUN_ID_RE = /^run_[A-Za-z0-9]+$/;
+
 export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunResult> {
   const now = deps.now ? deps.now() : Date.now();
   let startTs = now;
@@ -297,13 +311,15 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
   let runId: string;
 
   if (o.runId) {
+    if (!RUN_ID_RE.test(o.runId)) {
+      return { runId: '', exitCode: 2, output: `invalid run id "${o.runId}"` };
+    }
     runId = o.runId;
     const found = getAgent(o.agent, o.cwd);
     if (!found || found.disabled) {
       return { runId: '', exitCode: 2, output: found ? `agent "${o.agent}" is disabled` : `unknown agent "${o.agent}"` };
     }
     agent = found;
-    if (agent.type === 'openai-compatible' || agent.type === 'anthropic') key = resolveKey(agent);
     const existing = readRuns().find((r) => r.runId === runId);
     parent = existing
       ? { id: existing.parentClaudeSession, link: existing.parentLink }
@@ -312,6 +328,26 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
     const cont = resolveContinueSession(o.continueOf);
     if (cont.error) return { runId: '', exitCode: 2, output: cont.error };
     continueSessionId = cont.id;
+    if (agent.type === 'openai-compatible' || agent.type === 'anthropic') {
+      key = resolveKey(agent);
+      if (!key) {
+        const env = agent.apiKeyEnv ?? 'API_KEY';
+        const dir = runDirPath(runId);
+        mkdirSync(dir, { recursive: true });
+        const outputFile = join(dir, 'output.txt');
+        const eventsFile = join(dir, 'events.jsonl');
+        if (!existsSync(outputFile)) writeFileSync(outputFile, '', 'utf8');
+        if (!existsSync(eventsFile)) writeFileSync(eventsFile, '', 'utf8');
+        const failed: RunRecord = {
+          runId, ts: startTs, cwd: o.cwd, agent: o.agent, agentType: agent.type,
+          parentClaudeSession: parent.id, parentLink: parent.link, task: o.task, status: 'failed',
+          exitCode: 2, endedAt: now, continueOf: o.continueOf, outputFile, eventsFile,
+          error: `missing key: ${env}`,
+        };
+        appendRun(failed);
+        return { runId, exitCode: 2, output: `missing key: ${env}` };
+      }
+    }
   } else {
     const pre = preflightRun(o, now);
     if (!pre.ok) return { runId: '', exitCode: pre.exitCode, output: pre.output };
@@ -364,6 +400,16 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
       childSource = 'agy';
       const r = await runChild('agy', buildAgyArgs(agent, task, { readOnly: o.readOnly, continueOf: continueSessionId }), o.cwd, timeoutMs, deps, eventsFile, 'agy');
       output = r.output; exitCode = r.exitCode; childSessionId = r.childSessionId; tokens = r.tokens; timedOut = r.timedOut;
+      const parsedEmpty = r.parsedResponse === undefined || r.parsedResponse.trim() === '';
+      const missingResult = !r.sawResult || parsedEmpty;
+      if (!r.timedOut && missingResult) {
+        exitCode = 1;
+        // Prefer human-readable stderr, then raw stdout/stderr text, then fallback.
+        const stderrText = ((r.rawText ?? '').trim());
+        // If stdout was only JSON with empty response, rawText may contain it; prefer stderr when present.
+        const raw = (stderrText || (r.rawText ?? '').trim() || r.output || '').trim();
+        output = raw || 'agy produced no result';
+      }
     } else {
       task = appendFileBlocks(task, o.files ?? []);
       const fetchFn = deps.fetch ?? fetch;

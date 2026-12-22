@@ -137,4 +137,38 @@ describe('claudeAdapter', () => {
     expect(seen.length).toBe(2);
     expect(seen[1].summary).toBe('second');
   });
+
+  it('emits exactly one event when an emoji is split across appends mid-codepoint', async () => {
+    const proj = join(root, '-p-emoji');
+    await mkdir(proj, { recursive: true });
+    const file = join(proj, `33333333-3333-3333-3333-333333333333.jsonl`);
+    // First complete line so watcher has a baseline session.
+    const first = j({ type: 'user', uuid: 'u1', parentUuid: null, isSidechain: false, cwd: '/p-emoji', sessionId: '33333333-3333-3333-3333-333333333333', version: '2.0.0', timestamp: '2026-12-22T10:00:00.000Z', message: { role: 'user', content: 'hello' } });
+    await writeFile(file, first + '\n', 'utf8');
+
+    const adapter = claudeAdapter(root);
+    const seen: AgentEvent[] = [];
+    const stop = adapter.watch({}, (e) => seen.push(e), 30);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(seen.length).toBe(1);
+
+    const second = j({ type: 'user', uuid: 'u2', parentUuid: 'u1', isSidechain: false, cwd: '/p-emoji', sessionId: '33333333-3333-3333-3333-333333333333', version: '2.0.0', timestamp: '2026-12-22T10:00:05.000Z', message: { role: 'user', content: 'hi 😀 there' } }) + '\n';
+    const bytes = Buffer.from(second, 'utf8');
+    // Find the emoji bytes and split in the middle of the multibyte sequence.
+    const emoji = Buffer.from('😀');
+    const emojiIdx = bytes.indexOf(emoji);
+    expect(emojiIdx).toBeGreaterThan(-1);
+    const splitAt = emojiIdx + 1; // mid-codepoint
+    const { appendFile } = await import('node:fs/promises');
+    await appendFile(file, bytes.subarray(0, splitAt));
+    await new Promise((r) => setTimeout(r, 120));
+    // No complete line should be emitted yet.
+    expect(seen.length).toBe(1);
+
+    await appendFile(file, bytes.subarray(splitAt));
+    await new Promise((r) => setTimeout(r, 150));
+    stop();
+    expect(seen.length).toBe(2);
+    expect(seen[1].summary).toBe('hi 😀 there');
+  });
 });

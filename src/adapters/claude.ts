@@ -464,7 +464,7 @@ async function pollFile(
   f: SessionFilter,
   cb: (e: AgentEvent, s: Session) => void,
   offsets: Map<string, number>,
-  leftovers: Map<string, string>,
+  _leftovers: Map<string, string>,
   ensureSession: (file: string, nativeId: string, parent?: { parentId: string; agent?: string; toolUseId?: string }) => Promise<Session | null>,
 ): Promise<void> {
   let st;
@@ -477,7 +477,6 @@ async function pollFile(
   if (st.size < prev) {
     // file truncated/rotated; reset
     offsets.set(file, 0);
-    leftovers.set(file, '');
   }
   const offset = offsets.get(file) ?? 0;
   if (st.size === offset) return;
@@ -493,26 +492,21 @@ async function pollFile(
     const buf = Buffer.alloc(len);
     const { bytesRead } = await fh.read(buf, 0, len, offset);
     if (bytesRead <= 0) return;
-    // Read from the committed file offset only. If the previous read ended with a
-    // partial line we rewound the offset to its start, so we re-read it here once
-    // it has been completed (no leftover buffer needed, which avoids double-prepend).
-    const chunk = buf.subarray(0, bytesRead).toString('utf8');
-    const lines = chunk.split('\n');
-    // last element is either '' (chunk ended with newline) or a partial trailing line
-    const last = lines.pop() ?? '';
-    if (last.length === 0) {
-      // ended cleanly on a newline boundary
-      offsets.set(file, offset + bytesRead);
-      leftovers.delete(file);
-    } else {
-      // partial trailing line: rewind offset to the start of the partial so the next
-      // poll re-reads it together with the newly appended bytes.
-      const lastBytes = Buffer.byteLength(last, 'utf8');
-      offsets.set(file, offset + bytesRead - lastBytes);
-      leftovers.set(file, last);
+    const chunk = buf.subarray(0, bytesRead);
+    // Operate on bytes: only process complete lines up to and including the last 0x0A.
+    let lastNl = -1;
+    for (let i = chunk.length - 1; i >= 0; i--) {
+      if (chunk[i] === 0x0a) { lastNl = i; break; }
     }
+    if (lastNl < 0) {
+      // No complete line yet; re-read from same offset next tick.
+      return;
+    }
+    const completeBytes = chunk.subarray(0, lastNl + 1);
+    offsets.set(file, offset + completeBytes.length);
 
-    const completeLines = lines.filter((l) => l.trim().length > 0);
+    const text = completeBytes.toString('utf8');
+    const completeLines = text.split('\n').filter((l) => l.trim().length > 0);
     if (completeLines.length === 0) return;
 
     const sess = await ensureSession(file, nativeId, parent);

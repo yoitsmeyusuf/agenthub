@@ -169,12 +169,27 @@ export function opencodeAdapter(dbPath = opencodeDb()): Adapter {
     let lastSeen = 0;
     let stopped = false;
     let timer: NodeJS.Timeout;
+    let seeded = false;
+    const emitted = new Set<string>();
+
+    const emit = (event: AgentEvent, session: Session) => {
+      const key = `${event.sessionId}:${(event as any).callId ?? ''}:${event.ts}:${event.kind}:${event.toolName ?? ''}:${event.summary}`;
+      if (emitted.has(key)) return;
+      emitted.add(key);
+      cb(event, session);
+    };
 
     const poll = async () => {
       if (stopped) return;
       const db = openDb(dbPath);
       if (!db) return;
       try {
+        if (!seeded) {
+          const row = db.prepare(`SELECT MAX(COALESCE(time_updated, time_created, 0)) AS m FROM session_v2`).get() as any;
+          lastSeen = Number(row?.m ?? 0);
+          seeded = true;
+          return;
+        }
         const rows = db.prepare(`SELECT id, time_updated, time_created FROM session_v2
           WHERE time_updated > ? OR time_created > ?`).all(lastSeen, lastSeen) as any[];
         for (const row of rows) {
@@ -185,7 +200,7 @@ export function opencodeAdapter(dbPath = opencodeDb()): Adapter {
           if (!session) continue;
           const events = await readEvents(sId);
           for (const event of events) {
-            if (event.ts > lastSeen) cb(event, session);
+            if (event.ts > lastSeen) emit(event, session);
           }
           lastSeen = Math.max(lastSeen, Number(row.time_updated ?? row.time_created ?? 0));
         }
