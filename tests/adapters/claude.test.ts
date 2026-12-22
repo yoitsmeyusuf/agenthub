@@ -171,4 +171,70 @@ describe('claudeAdapter', () => {
     expect(seen.length).toBe(2);
     expect(seen[1].summary).toBe('hi 😀 there');
   });
+
+  it('watch does not warn on partial trailing line and does not leak events when cwd appears later (finding 8)', async () => {
+    const proj = join(root, '-proj-b');
+    await mkdir(proj, { recursive: true });
+    const file = join(proj, `44444444-4444-4444-4444-444444444444.jsonl`);
+    // First line has no cwd (file-history-snapshot like) - session project unknown.
+    const first = j({ type: 'file-history-snapshot', messageId: 'm1', snapshot: { trackedFileBackups: {} }, isSnapshotUpdate: false });
+    await writeFile(file, first + '\n', 'utf8');
+
+    const adapter = claudeAdapter(root);
+    const seen: AgentEvent[] = [];
+    const seenSessions: string[] = [];
+    const stop = adapter.watch({ project: '/proj/A' }, (e, s) => {
+      seen.push(e);
+      seenSessions.push(s.project);
+    }, 30);
+    await new Promise((r) => setTimeout(r, 120));
+
+    // Append a half-written second line that contains cwd for /proj/B but no newline yet.
+    const partial = '{"type":"user","uuid":"u1","parentUuid":null,"isSidechain":false,"cwd":"/proj/B","sessionId":"44444444-4444-4444-4444-444444444444","version":"2.0.0","timestamp":"2026-12-22T10:00:00.000Z","message":{"role":"user","content":"secret from B"';
+    await appendFile(file, partial, 'utf8');
+    await new Promise((r) => setTimeout(r, 150));
+
+    // No events should leak, and no spurious parse warning should be emitted.
+    expect(seen.length).toBe(0);
+    expect(adapter.warnings.filter((w) => w.includes('unparseable'))).toEqual([]);
+
+    // Complete the line and append a follow-up assistant line from /proj/B.
+    await appendFile(file, '}}\n', 'utf8');
+    const second = j({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', isSidechain: false, cwd: '/proj/B', sessionId: '44444444-4444-4444-4444-444444444444', version: '2.0.0', timestamp: '2026-12-22T10:00:05.000Z', requestId: 'req_1', message: { role: 'assistant', model: 'claude-sonnet-4-20250514', id: 'msg_1', type: 'message', usage: { input_tokens: 1, output_tokens: 1 }, content: [{ type: 'text', text: 'reply from B' }] } });
+    await appendFile(file, second + '\n', 'utf8');
+    await new Promise((r) => setTimeout(r, 200));
+    stop();
+
+    // Still no events leaked to /proj/A watcher.
+    expect(seen.length).toBe(0);
+    expect(seenSessions).toEqual([]);
+    expect(adapter.warnings.filter((w) => w.includes('unparseable'))).toEqual([]);
+  });
+
+  it('watch refreshes empty project when cwd appears later (finding 8)', async () => {
+    const proj = join(root, '-proj-late');
+    await mkdir(proj, { recursive: true });
+    const file = join(proj, `55555555-5555-5555-5555-555555555555.jsonl`);
+    // First record has no cwd.
+    const first = j({ type: 'file-history-snapshot', messageId: 'm1', snapshot: { trackedFileBackups: {} }, isSnapshotUpdate: false });
+    await writeFile(file, first + '\n', 'utf8');
+
+    const adapter = claudeAdapter(root);
+    const seen: Array<{ summary: string; project: string }> = [];
+    // Watch with project filter matching the eventual project.
+    const stop = adapter.watch({ project: '/proj/LATE' }, (e, s) => {
+      seen.push({ summary: e.summary, project: s.project });
+    }, 30);
+    await new Promise((r) => setTimeout(r, 120));
+
+    // Now a complete line arrives that includes cwd.
+    const second = j({ type: 'user', uuid: 'u1', parentUuid: null, isSidechain: false, cwd: '/proj/LATE', sessionId: '55555555-5555-5555-5555-555555555555', version: '2.0.0', timestamp: '2026-12-22T10:00:00.000Z', message: { role: 'user', content: 'hello late' } });
+    await appendFile(file, second + '\n', 'utf8');
+    await new Promise((r) => setTimeout(r, 200));
+    stop();
+
+    expect(seen.length).toBe(1);
+    expect(seen[0].summary).toBe('hello late');
+    expect(seen[0].project).toBe('/proj/LATE');
+  });
 });

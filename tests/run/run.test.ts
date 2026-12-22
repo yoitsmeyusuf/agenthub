@@ -161,6 +161,37 @@ describe('runAgent', () => {
     expect(args[args.length - 1]).toBe('Use only file read/search tools; do not run shell commands. Review code');
   });
 
+  it('agy forwards --file contents in the prompt', async () => {
+    const filePath = join(home, 'note.txt');
+    writeFileSync(filePath, 'FILE_CONTENT_MARKER', 'utf8');
+    const calls: SpawnCall[] = [];
+    const result = await runAgent(
+      { agent: 'agy:flash', task: 'Review code', cwd: '/tmp/project', readOnly: true, files: [filePath] },
+      { spawn: fakeSpawn([agyInit, agyResult], calls) },
+    );
+    expect(result.exitCode).toBe(0);
+    const args = calls[0]!.args;
+    expect(args[args.length - 2]).toBe('-p');
+    expect(args[args.length - 1]).toContain('FILE_CONTENT_MARKER');
+    expect(args[args.length - 1]).toContain(`text:file=${filePath}`);
+  });
+
+  it('anthropic base URL without /v1 is normalized to /v1/messages', async () => {
+    saveAgent({
+      name: 'test-anthropic', type: 'anthropic', description: 'Anthropic API',
+      baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-5', apiKeyEnv: 'TEST_API_KEY',
+      notes: [], limits: {},
+    });
+    process.env.TEST_API_KEY = 'sk-test';
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    const result = await runAgent(
+      { agent: 'test-anthropic', task: 'Ping', cwd: '/tmp/project' },
+      { fetch: fakeFetch({ content: [{ type: 'text', text: 'pong' }] }, requests) },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(requests[0]!.url).toBe('https://api.anthropic.com/v1/messages');
+  });
+
   it('opencode fake stdout split mid-line yields Hello world, summed tokens and childSessionId', async () => {
     const combined = opencodeText('Hello ') + opencodeText('world') + opencodeStepFinish(12, 34);
     const cut = opencodeText('Hello ').length + Math.floor(opencodeText('world').length / 2);

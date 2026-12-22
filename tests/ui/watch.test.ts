@@ -73,7 +73,7 @@ describe('watch plain mode', () => {
             type: 'tool_use',
             id: 'toolu-watch-1',
             name: 'Bash',
-            input: { command: 'opencode run --agent plan "inspect the watch feature"' },
+            input: { command: 'agenthub run opencode:plan "inspect the watch feature"' },
           }],
         },
       }) + '\n', 'utf8');
@@ -95,6 +95,71 @@ describe('watch plain mode', () => {
       await waitFor(() => output.some((line) => line.includes('claude → opencode:plan')));
       expect(output.join('\n')).toContain('"inspect the watch feature"');
       expect(output.join('\n')).toContain('⏳');
+    } finally {
+      stop();
+    }
+  });
+
+  it('does not drop a newer delegation just because an older run exists in the same Claude session', async () => {
+    tempRoot = await mkdtemp(join(tmpdir(), 'agenthub-watch-'));
+    const claudeRoot = join(tempRoot, 'claude');
+    const dataRoot = join(tempRoot, 'data');
+    const configRoot = join(tempRoot, 'config');
+    for (const [key, value] of [
+      ['AGENTHUB_HOME', configRoot],
+      ['AGENTHUB_DATA', dataRoot],
+      ['AGENTHUB_CLAUDE_ROOT', claudeRoot],
+      ['AGENTHUB_OPENCODE_DB', join(tempRoot, 'missing-opencode.db')],
+      ['AGENTHUB_AGY_ROOT', join(tempRoot, 'missing-agy')],
+    ] as const) rememberAndSetEnv(key, value);
+
+    const projectDir = process.cwd().replace(/[^A-Za-z0-9]/g, '-');
+    const claudeProject = join(claudeRoot, projectDir);
+    await mkdir(claudeProject, { recursive: true });
+    const sessionFile = join(claudeProject, `${SESSION_ID}.jsonl`);
+    await writeFile(sessionFile, JSON.stringify({
+      type: 'user',
+      uuid: 'user-1',
+      cwd: process.cwd(),
+      timestamp: new Date().toISOString(),
+      message: { role: 'user', content: 'please delegate two tasks' },
+    }) + '\n', 'utf8');
+
+    await mkdir(dataRoot, { recursive: true });
+    await appendFile(join(dataRoot, 'runs.jsonl'), JSON.stringify({
+      runId: 'run_watch_old',
+      ts: Date.now() - 10_000,
+      cwd: process.cwd(),
+      agent: 'opencode:plan',
+      agentType: 'opencode',
+      parentClaudeSession: SESSION_ID,
+      parentLink: 'exact',
+      task: 'first delegated task',
+      status: 'succeeded',
+      exitCode: 0,
+    }) + '\n', 'utf8');
+
+    const output: string[] = [];
+    const stop = await runWatchPlain({ intervalMs: 25 }, (line) => output.push(line));
+    try {
+      await appendFile(sessionFile, JSON.stringify({
+        type: 'assistant',
+        uuid: 'assistant-1',
+        cwd: process.cwd(),
+        timestamp: new Date().toISOString(),
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'tool_use',
+            id: 'toolu-watch-2',
+            name: 'Bash',
+            input: { command: 'opencode run --agent plan "second delegated task"' },
+          }],
+        },
+      }) + '\n', 'utf8');
+
+      await waitFor(() => output.some((line) => line.includes('second delegated task')));
+      expect(output.join('\n')).toContain('"second delegated task"');
     } finally {
       stop();
     }

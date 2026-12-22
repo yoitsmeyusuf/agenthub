@@ -50,12 +50,16 @@ function runItem(run: RunRecord): WatchItem {
   };
 }
 
+/** The `agenthub run` record started by this delegation event: same Claude session,
+ * the event's command is an `agenthub run`, and the run began within 30 s after it. */
 function matchingRun(event: AgentEvent): RunRecord | undefined {
   if (event.source !== 'claude' || !event.sessionId.startsWith('claude:')) return undefined;
+  const hay = event.body ?? event.summary;
+  if (!/\bagenthub\s+run\b/.test(hay)) return undefined;
   const nativeId = event.sessionId.slice('claude:'.length);
   return readRuns()
-    .filter((run) => run.parentClaudeSession === nativeId)
-    .sort((a, b) => b.ts - a.ts)[0];
+    .filter((run) => run.parentClaudeSession === nativeId && run.ts >= event.ts && run.ts - event.ts <= 30_000)
+    .sort((a, b) => a.ts - b.ts)[0];
 }
 
 function parseDelegation(event: AgentEvent): { agent: string; task: string } | undefined {

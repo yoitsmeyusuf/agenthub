@@ -123,7 +123,12 @@ async function readLines(file: string): Promise<{ records: JsonRecord[]; badLine
   } catch {
     return { records: [], badLines: 0 };
   }
-  const lines = raw.split('\n').filter((l) => l.trim().length > 0);
+  // Only parse complete lines. A trailing fragment without a final newline is
+  // likely a partially-written line (watch writes are append-only); do not warn.
+  const hasTrailingNewline = raw.endsWith('\n');
+  const parts = raw.split('\n');
+  if (!hasTrailingNewline) parts.pop();
+  const lines = parts.filter((l) => l.trim().length > 0);
   const records: JsonRecord[] = [];
   let badLines = 0;
   for (const line of lines) {
@@ -409,13 +414,27 @@ export function claudeAdapter(root = claudeRoot()): Adapter {
 
       const ensureSession = async (file: string, nativeId: string, parent?: { parentId: string; agent?: string; toolUseId?: string }): Promise<Session | null> => {
         const cached = knownSessions.get(file);
-        if (cached) return cached;
+        if (cached && cached.project) return cached;
         const records = await loadSessionFile(file);
         const sess = sessionFromRecords(nativeId, records, parent
           ? { parentId: parent.parentId, linkKind: 'exact', agent: parent.agent, meta: parent.toolUseId ? { toolUseId: parent.toolUseId } : undefined }
           : { linkKind: 'none' });
-        if (sess) knownSessions.set(file, sess);
-        return sess;
+        if (sess) {
+          // Cache only when project is known; otherwise keep rechecking so a
+          // later cwd-bearing record can resolve the session's project.
+          // If we already had a cached session (empty project), update it in
+          // place so any external references see the resolved project.
+          if (!cached || sess.project) {
+            knownSessions.set(file, sess);
+          } else {
+            // keep existing cached (empty project) but refresh mutable fields
+            cached.title = sess.title;
+            cached.startedAt = sess.startedAt;
+            cached.endedAt = sess.endedAt;
+            return cached;
+          }
+        }
+        return sess ?? cached ?? null;
       };
 
       const poll = async () => {

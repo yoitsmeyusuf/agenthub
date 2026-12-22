@@ -173,6 +173,62 @@ describe('agyAdapter', () => {
     expect(s!.project).toBe(workspace);
   });
 
+  it('skips malformed file:// URIs without crashing listSessions, readEvents or watch', async () => {
+    const root = makeTempDir();
+    const workspace = makeTempDir();
+    const toolDir = makeTempDir();
+    const dbPath = join(root, 'conv-bad-uri.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type TEXT, status TEXT, metadata BLOB, step_payload BLOB);');
+    const insert = db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)');
+
+    // Malformed percent-encoding appears before the valid workspace URI in the same row.
+    insert.run(
+      0,
+      'PLANNER_RESPONSE',
+      'DONE',
+      new Uint8Array(0),
+      new Uint8Array([
+        ...encodeFieldString(1, `file://${toolDir}/100%done`),
+        ...encodeFieldString(2, 'file://' + workspace),
+        ...encodeFieldString(3, 'task text with bad URI'),
+      ]),
+    );
+
+    const adapter = agyAdapter(root);
+    const sessions = await adapter.listSessions({});
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]!.project).toBe(workspace);
+
+    const events = await adapter.readEvents('agy:conv-bad-uri');
+    expect(events).toHaveLength(1);
+    expect(events[0]!.body).toContain('task text with bad URI');
+
+    const seen: string[] = [];
+    const stop = adapter.watch({}, (e) => {
+      seen.push(e.body ?? e.summary);
+    }, 50);
+    try {
+      insert.run(
+        1,
+        'CODE_ACTION',
+        'DONE',
+        new Uint8Array(0),
+        new Uint8Array([
+          ...encodeFieldString(1, 'file:///tmp/%s'),
+          ...encodeFieldString(2, toolDir),
+          ...encodeFieldString(3, 'appended step with bad URI'),
+        ]),
+      );
+      await new Promise((r) => setTimeout(r, 250));
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toContain('appended step with bad URI');
+    } finally {
+      stop();
+      db.close();
+    }
+  });
+
   it('missing root returns empty without warnings', async () => {
     const missing = join(tmpdir(), `agenthub-missing-agy-${Date.now()}-${Math.random()}`);
     const adapter = agyAdapter(missing);

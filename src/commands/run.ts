@@ -11,7 +11,7 @@ export function registerRunCommands(program: Command): void {
     .option('--read-only', 'force read-only mode')
     .option('--continue <runId>', 'continue a previous run')
     .option('--bg', 'run in background')
-    .option('--file <file...>', 'append file contents', (value: string, previous: string[] = []) => [...previous, value])
+    .option('--file <file>', 'append file contents (repeatable)', (value: string, previous: string[] = []) => [...previous, value])
     .option('--timeout <ms>', 'timeout in milliseconds')
     .option('--_runId <runId>', 'internal background run id', '')
     .action(async (agentName: string, task: string, opts: any) => {

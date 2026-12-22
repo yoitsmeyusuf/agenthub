@@ -25,7 +25,7 @@ yalnızca `agenthub` kurulu/çalışır değilse veya ihtiyaç duyulan bir seçe
 desteklemiyorsa yedek yoldur.
 
 ```bash
-agenthub run <ajan> [--read-only] [--file <yol>] [--timeout <ms>] "<görev>"
+agenthub run <ajan> [--read-only] [--file <yol>]... [--timeout <ms>] "<görev>"
 agenthub run <ajan> --continue <runId> "<devam görevi>"   # aynı alt oturumda bağlamı koru
 agenthub run <ajan> --bg "<uzun görev>"                    # runId döner
 agenthub status [runId]   ·   agenthub result <runId>

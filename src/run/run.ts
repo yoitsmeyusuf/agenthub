@@ -289,7 +289,7 @@ export function startBackground(
   const args = [process.argv[1], 'run', o.agent, o.task];
   if (o.readOnly) args.push('--read-only');
   if (o.continueOf) args.push('--continue', o.continueOf);
-  if (o.files?.length) args.push('--file', ...o.files);
+  for (const file of o.files ?? []) args.push('--file', file);
   if (o.timeoutMs !== undefined) args.push('--timeout', String(o.timeoutMs));
   args.push('--_runId', runId);
 
@@ -398,6 +398,7 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
       }
     } else if (agent.type === 'agy') {
       childSource = 'agy';
+      task = appendFileBlocks(task, o.files ?? []);
       const r = await runChild('agy', buildAgyArgs(agent, task, { readOnly: o.readOnly, continueOf: continueSessionId }), o.cwd, timeoutMs, deps, eventsFile, 'agy');
       output = r.output; exitCode = r.exitCode; childSessionId = r.childSessionId; tokens = r.tokens; timedOut = r.timedOut;
       const parsedEmpty = r.parsedResponse === undefined || r.parsedResponse.trim() === '';
@@ -418,8 +419,9 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
       let response: Response;
       try {
         if (agent.type === 'anthropic') {
-          const base = agent.baseUrl ?? 'https://api.anthropic.com/v1';
-          response = await fetchFn(`${base.replace(/\/$/, '')}/messages`, {
+          let base = (agent.baseUrl ?? 'https://api.anthropic.com/v1').replace(/\/$/, '');
+          if (base === 'https://api.anthropic.com') base += '/v1';
+          response = await fetchFn(`${base}/messages`, {
             method: 'POST', headers: { 'x-api-key': key!, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
             body: JSON.stringify({ model: agent.model, max_tokens: 8192, messages: [{ role: 'user', content: task }] }), signal: controller.signal,
           });

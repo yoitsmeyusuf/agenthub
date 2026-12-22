@@ -25,6 +25,8 @@ interface AgentOverride {
   notes?: string[];
   limits?: { perSession?: number; perDay?: number };
   disabled?: boolean;
+  group?: string;
+  model?: string;
 }
 
 interface GlobalStore {
@@ -110,6 +112,8 @@ function applyOverride(def: AgentDef, ov?: AgentOverride): AgentDef {
     notes: ov.notes ? [...def.notes, ...ov.notes] : [...def.notes],
     limits: mergeLimits(def.limits, ov.limits),
     ...(ov.disabled !== undefined ? { disabled: ov.disabled } : {}),
+    ...(ov.group !== undefined ? { group: ov.group } : {}),
+    ...(ov.model !== undefined ? { model: ov.model } : {}),
   };
 }
 
@@ -210,6 +214,8 @@ export function saveAgent(def: AgentDef): void {
       limits: mergeLimits({}, def.limits),
     };
     if (def.disabled !== undefined) ov.disabled = def.disabled;
+    if (def.group !== undefined) ov.group = def.group;
+    if (def.model !== undefined) ov.model = def.model;
     store.overrides[def.name] = ov;
     writeJson(agentsFile(), store);
     return;

@@ -165,6 +165,9 @@ export function opencodeAdapter(dbPath = opencodeDb()): Adapter {
     }
   }
 
+  const eventKey = (event: AgentEvent): string =>
+    `${event.sessionId}:${(event as any).callId ?? ''}:${event.ts}:${event.kind}:${event.toolName ?? ''}:${event.summary}`;
+
   function watch(f: SessionFilter, cb: (e: AgentEvent, s: Session) => void, intervalMs = 1000): () => void {
     let lastSeen = 0;
     let stopped = false;
@@ -173,7 +176,7 @@ export function opencodeAdapter(dbPath = opencodeDb()): Adapter {
     const emitted = new Set<string>();
 
     const emit = (event: AgentEvent, session: Session) => {
-      const key = `${event.sessionId}:${(event as any).callId ?? ''}:${event.ts}:${event.kind}:${event.toolName ?? ''}:${event.summary}`;
+      const key = eventKey(event);
       if (emitted.has(key)) return;
       emitted.add(key);
       cb(event, session);
@@ -187,23 +190,35 @@ export function opencodeAdapter(dbPath = opencodeDb()): Adapter {
         if (!seeded) {
           const row = db.prepare(`SELECT MAX(COALESCE(time_updated, time_created, 0)) AS m FROM session_v2`).get() as any;
           lastSeen = Number(row?.m ?? 0);
+          // Remember pre-existing events without emitting them. Part updates (e.g. a tool
+          // call completing) keep their original time_created, so a later tool_result can
+          // have a ts <= lastSeen while still being a new event.
+          const ids = db.prepare(`SELECT id FROM session_v2`).all() as any[];
+          for (const r of ids) {
+            for (const event of await readEvents(sessionId('opencode', String(r.id)))) {
+              emitted.add(eventKey(event));
+            }
+          }
           seeded = true;
           return;
         }
+        const since = lastSeen;
         const rows = db.prepare(`SELECT id, time_updated, time_created FROM session_v2
-          WHERE time_updated > ? OR time_created > ?`).all(lastSeen, lastSeen) as any[];
+          WHERE time_updated > ? OR time_created > ?`).all(since, since) as any[];
+        let maxTs = lastSeen;
         for (const row of rows) {
+          maxTs = Math.max(maxTs, Number(row.time_updated ?? 0), Number(row.time_created ?? 0));
           const nativeId = String(row.id);
           const sId = sessionId('opencode', nativeId);
           const sessions = await listSessions(f);
           const session = sessions.find(s => s.id === sId);
           if (!session) continue;
           const events = await readEvents(sId);
-          for (const event of events) {
-            if (event.ts > lastSeen) emit(event, session);
-          }
-          lastSeen = Math.max(lastSeen, Number(row.time_updated ?? row.time_created ?? 0));
+          // Emit every unseen event of a changed session; dedup via `emitted` prevents
+          // re-emitting events (including tool_call/tool_result) on later polls.
+          for (const event of events) emit(event, session);
         }
+        lastSeen = maxTs;
       } catch (err) {
         warning(err);
       } finally {

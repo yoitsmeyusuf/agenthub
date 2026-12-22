@@ -12,22 +12,27 @@ import {
   type AgentDef,
 } from '../../src/agents/registry.js';
 import { saveSecret } from '../../src/agents/secrets.js';
+import { appendRun, countRuns } from '../../src/run/store.js';
 import { agentsFile, overridesFile } from '../../src/paths.js';
 
 const savedEnv = { ...process.env };
 let tempHome: string;
 let tempProject: string;
+let tempData: string;
 
 beforeEach(() => {
   tempHome = mkdtempSync(join(tmpdir(), 'agenthub-reg-home-'));
   tempProject = mkdtempSync(join(tmpdir(), 'agenthub-reg-proj-'));
+  tempData = mkdtempSync(join(tmpdir(), 'agenthub-reg-data-'));
   process.env.AGENTHUB_HOME = tempHome;
+  process.env.AGENTHUB_DATA = tempData;
 });
 
 afterEach(() => {
   process.env = { ...savedEnv };
   rmSync(tempHome, { recursive: true, force: true });
   rmSync(tempProject, { recursive: true, force: true });
+  rmSync(tempData, { recursive: true, force: true });
 });
 
 describe('agent registry', () => {
@@ -120,5 +125,82 @@ describe('agent registry', () => {
   it('throws when adding note or limit to an unknown agent', () => {
     expect(() => addNote('unknown-agent', 'note')).toThrow();
     expect(() => setLimit('unknown-agent', { perDay: 3 })).toThrow();
+  });
+
+  it('saveAgent persists group and model on builtin overrides', () => {
+    saveAgent({
+      name: 'opencode:plan',
+      type: 'opencode',
+      description: 'OpenCode read-only planning & analysis',
+      model: 'opencode/big-pickle',
+      group: 'oc',
+      notes: ['Keep diffs small'],
+      limits: { perSession: 2 },
+      disabled: false,
+    });
+
+    expect(getAgent('opencode:plan')).toMatchObject({
+      name: 'opencode:plan',
+      type: 'opencode',
+      builtin: true,
+      opencodeAgent: 'plan',
+      model: 'opencode/big-pickle',
+      group: 'oc',
+      notes: ['Keep diffs small'],
+      limits: { perSession: 2 },
+      disabled: false,
+    });
+
+    const store = JSON.parse(readFileSync(agentsFile(), 'utf8'));
+    expect(store.overrides['opencode:plan']).toEqual({
+      notes: ['Keep diffs small'],
+      limits: { perSession: 2 },
+      disabled: false,
+      group: 'oc',
+      model: 'opencode/big-pickle',
+    });
+  });
+
+  it('countRuns shares the group budget across builtin agents saved with a shared group', () => {
+    const shared = {
+      type: 'opencode' as const,
+      group: 'oc',
+      notes: [],
+      limits: { perSession: 2 },
+    };
+    saveAgent({ ...shared, name: 'opencode:plan', description: 'plan' });
+    saveAgent({ ...shared, name: 'opencode:build', description: 'build' });
+
+    const plan = getAgent('opencode:plan');
+    const build = getAgent('opencode:build');
+    expect(plan?.group).toBe('oc');
+    expect(build?.group).toBe('oc');
+
+    const now = 2000000000000;
+    appendRun({
+      runId: 'r1',
+      ts: now - 1000,
+      cwd: tempProject,
+      agent: 'opencode:plan',
+      agentType: 'opencode',
+      parentClaudeSession: 's1',
+      parentLink: 'exact',
+      task: 'first',
+      status: 'succeeded',
+    });
+    appendRun({
+      runId: 'r2',
+      ts: now - 2000,
+      cwd: tempProject,
+      agent: 'opencode:build',
+      agentType: 'opencode',
+      parentClaudeSession: 's1',
+      parentLink: 'exact',
+      task: 'second',
+      status: 'succeeded',
+    });
+
+    expect(countRuns(plan!, 's1', now)).toEqual({ session: 2, day: 2 });
+    expect(countRuns(build!, 's1', now)).toEqual({ session: 2, day: 2 });
   });
 });

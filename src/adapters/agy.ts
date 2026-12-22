@@ -152,7 +152,13 @@ function readConversation(
     if (!workspaceUri) {
       for (const s of filtered) {
         if (s.startsWith('file:///')) {
-          const dir = decodeURIComponent(s.slice('file://'.length)).replace(/\/+$/, '');
+          let dir: string;
+          try {
+            dir = decodeURIComponent(s.slice('file://'.length)).replace(/\/+$/, '');
+          } catch {
+            // skip malformed file:// URIs
+            continue;
+          }
           if (isExistingDir(dir)) { workspaceUri = dir; break; }
         }
       }

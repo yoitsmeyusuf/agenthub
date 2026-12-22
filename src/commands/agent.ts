@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
+import { PassThrough, Writable } from 'node:stream';
 import type { Command } from 'commander';
 import { syncClaudeMd } from '../agents/claudemd.js';
 import {
@@ -92,19 +93,107 @@ function printTable(rows: string[][]): void {
   }
 }
 
+interface Prompter {
+  ask: (label: string, opts?: { secret?: boolean }) => Promise<string>;
+  close: () => void;
+}
+
+/** Reads interactive answers, muting readline echo while a secret is typed. */
+function createPrompter(): Prompter {
+  let muted = false;
+  const rlOutput = new Writable({
+    write(chunk, encoding, callback) {
+      if (!muted) process.stdout.write(chunk, encoding);
+      callback();
+    },
+  });
+  Object.defineProperty(rlOutput, 'isTTY', { value: process.stdout.isTTY });
+  Object.defineProperty(rlOutput, 'columns', { get: () => process.stdout.columns });
+
+  const tty = Boolean(process.stdin.isTTY);
+  if (tty) process.stdin.setRawMode(true);
+  process.stdin.setEncoding('utf8');
+  const feeder = new PassThrough();
+  const pending: string[] = [];
+  let partial = '';
+  let waiting = false;
+
+  const onData = (text: string) => {
+    if (tty) {
+      feeder.write(text);
+      return;
+    }
+    partial += text;
+    let idx: number;
+    let delivered = false;
+    while ((idx = partial.indexOf('\n')) !== -1) {
+      const line = partial.slice(0, idx).replace(/\r$/, '');
+      partial = partial.slice(idx + 1);
+      if (waiting && !delivered) {
+        feeder.write(line + '\n');
+        delivered = true;
+      } else {
+        pending.push(line);
+      }
+    }
+  };
+  const onEnd = () => {
+    if (tty || partial.length === 0) return;
+    const line = partial.replace(/\r$/, '');
+    partial = '';
+    if (waiting) feeder.write(line + '\n');
+    else pending.push(line);
+  };
+  process.stdin.on('data', onData);
+  process.stdin.on('end', onEnd);
+
+  const rl = createInterface({ input: feeder, output: rlOutput, terminal: tty });
+
+  const ask = async (label: string, opts?: { secret?: boolean }): Promise<string> => {
+    if (!tty && pending.length > 0) {
+      const value = pending.shift()!;
+      process.stdout.write(label);
+      if (!opts?.secret) process.stdout.write(value + '\n');
+      return value.trim();
+    }
+    waiting = true;
+    try {
+      if (opts?.secret) {
+        process.stdout.write(label);
+        muted = true;
+        try { return (await rl.question('')).trim(); }
+        finally { muted = false; process.stdout.write('\n'); }
+      }
+      return (await rl.question(label)).trim();
+    } finally {
+      waiting = false;
+    }
+  };
+
+  return {
+    ask,
+    close: () => {
+      process.stdin.off('data', onData);
+      process.stdin.off('end', onEnd);
+      if (tty) process.stdin.setRawMode(false);
+      rl.close();
+      feeder.end();
+      process.stdin.pause();
+    },
+  };
+}
+
 async function promptAddInputs(opts: AddCommandOptions): Promise<{
   def: AgentDef;
   apiKey?: string;
 }> {
   const interactive = !opts.name || !opts.type;
-  const rl = interactive
-    ? createInterface({ input: process.stdin, output: process.stdout })
-    : undefined;
+  const prompter = interactive ? createPrompter() : undefined;
 
-  const ask = async (label: string, preset?: string): Promise<string> => {
+  const ask = async (label: string, preset?: string, opts?: { secret?: boolean }): Promise<string> => {
     if (preset !== undefined) return preset;
-    if (!rl) return '';
-    return (await rl.question(label)).trim();
+    if (!prompter) return '';
+    return prompter.ask(label, opts);
   };
 
   try {
@@ -129,7 +218,7 @@ async function promptAddInputs(opts: AddCommandOptions): Promise<{
     let agyMode = opts.agyMode;
 
     if (type === 'openai-compatible' || type === 'anthropic') {
-      const defaultBase = type === 'anthropic' ? 'https://api.anthropic.com' : '';
+      const defaultBase = type === 'anthropic' ? 'https://api.anthropic.com/v1' : '';
       const baseAnswer = await ask(
         `Base URL${defaultBase ? ` [${defaultBase}]` : ''}: `,
         baseUrl,
@@ -146,9 +235,11 @@ async function promptAddInputs(opts: AddCommandOptions): Promise<{
       );
       apiKeyEnv = envAnswer || defaultEnv || undefined;
 
-      if (apiKeyEnv && apiKey === undefined && rl) {
+      if (apiKeyEnv && apiKey === undefined && prompter) {
         const keyAnswer = await ask(
           `API key value for ${apiKeyEnv} (optional, stored in secrets.env 0600): `,
+          undefined,
+          { secret: true },
         );
         if (keyAnswer) apiKey = keyAnswer;
       }
@@ -182,7 +273,7 @@ async function promptAddInputs(opts: AddCommandOptions): Promise<{
     let notes: string[];
     if (opts.notes && opts.notes.length > 0) {
       notes = opts.notes;
-    } else if (rl) {
+    } else if (prompter) {
       const noteLine = await ask('Notes (optional): ');
       notes = noteLine ? [noteLine] : [];
     } else {
@@ -192,13 +283,13 @@ async function promptAddInputs(opts: AddCommandOptions): Promise<{
     const perSessionRaw =
       opts.perSession !== undefined
         ? opts.perSession
-        : rl
+        : prompter
           ? await ask('Limit per session (optional integer): ')
           : undefined;
     const perDayRaw =
       opts.perDay !== undefined
         ? opts.perDay
-        : rl
+        : prompter
           ? await ask('Limit per day (optional integer): ')
           : undefined;
 
@@ -226,7 +317,7 @@ async function promptAddInputs(opts: AddCommandOptions): Promise<{
 
     return { def, apiKey };
   } finally {
-    rl?.close();
+    prompter?.close();
   }
 }
 

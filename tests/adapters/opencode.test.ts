@@ -144,4 +144,96 @@ describe('OpenCode adapter', () => {
     expect(newEvents.length).toBe(1);
     expect(seen.filter((s) => s.includes('ses_old'))).toEqual([]);
   });
+
+  function watchDb(): { path: string; db: DatabaseSync } {
+    const dir = mkdtempSync(join(tmpdir(), 'agenthub-opencode-watch-bug-'));
+    dirs.push(dir);
+    const path = join(dir, 'opencode.db');
+    const db = new DatabaseSync(path);
+    db.exec(`
+      CREATE TABLE session_v2 (
+        id TEXT, parent_id TEXT, directory TEXT, title TEXT, slug TEXT,
+        agent TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER,
+        cost REAL, time_created INTEGER, time_updated INTEGER
+      );
+      CREATE TABLE session_message (
+        session_id TEXT, type TEXT, seq INTEGER, data TEXT, time_created INTEGER
+      );
+      CREATE TABLE session_part (
+        message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+        call_id TEXT, data TEXT, time_created INTEGER
+      );
+    `);
+    return { path, db };
+  }
+
+  it('watch emits tool_result when a running tool part completes with unchanged time_created', async () => {
+    const { path, db } = watchDb();
+    const running = JSON.stringify({ name: 'bash', state: { status: 'running', input: { command: 'echo hi' } } });
+    const completed = JSON.stringify({
+      name: 'bash',
+      state: { status: 'completed', input: { command: 'echo hi' }, content: [{ text: 'hi' }] },
+    });
+
+    const adapter = opencodeAdapter(path);
+    const seen: string[] = [];
+    const stop = adapter.watch({}, (e) => seen.push(`${e.sessionId}:${e.kind}:${e.summary}`), 20);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(seen).toEqual([]);
+
+    // (a) tool call starts at t=1000 with running status
+    db.prepare(`INSERT INTO session_v2
+      (id,parent_id,directory,title,slug,agent,model,tokens_input,tokens_output,cost,time_created,time_updated)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      'ses_a', null, '/tmp/project', 'A', 'a', 'build', null, 0, 0, 0, 1000, 1000,
+    );
+    db.prepare(`INSERT INTO session_part
+      (message_id,session_id,ordinal,type,call_id,data,time_created)
+      VALUES (?,?,?,?,?,?,?)`).run('msg_a', 'ses_a', 1, 'tool', 'call_1', running, 1000);
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(seen.filter((s) => s === 'opencode:ses_a:tool_call:bash {"command":"echo hi"}')).toHaveLength(1);
+    expect(seen.filter((s) => s.startsWith('opencode:ses_a:tool_result'))).toEqual([]);
+
+    // the same part row completes at t=2000, but time_created stays 1000
+    db.prepare(`UPDATE session_part SET data=? WHERE call_id=?`).run(completed, 'call_1');
+    db.prepare(`UPDATE session_v2 SET time_updated=? WHERE id=?`).run(2000, 'ses_a');
+    await new Promise((r) => setTimeout(r, 120));
+    stop();
+    db.close();
+
+    expect(seen.filter((s) => s === 'opencode:ses_a:tool_result:hi')).toHaveLength(1);
+    expect(seen.filter((s) => s.startsWith('opencode:ses_a:tool_call'))).toHaveLength(1);
+  });
+
+  it('watch emits events from every session updated in the same poll', async () => {
+    const { path, db } = watchDb();
+    db.prepare(`INSERT INTO session_v2
+      (id,parent_id,directory,title,slug,agent,model,tokens_input,tokens_output,cost,time_created,time_updated)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      'ses_seed', null, '/tmp/project', 'Seed', 'seed', 'plan', null, 0, 0, 0, 1000, 1000,
+    );
+
+    const adapter = opencodeAdapter(path);
+    const seen: string[] = [];
+    const stop = adapter.watch({}, (e) => seen.push(`${e.sessionId}:${e.kind}:${e.summary}`), 20);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(seen).toEqual([]);
+
+    // (b) both sessions update in one tick; insertion order gives descending time_updated
+    for (const [id, ts, text] of [['ses_a', 2000, 'Message A'], ['ses_b', 1500, 'Message B']] as const) {
+      db.prepare(`INSERT INTO session_v2
+        (id,parent_id,directory,title,slug,agent,model,tokens_input,tokens_output,cost,time_created,time_updated)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, null, '/tmp/project', id, id, 'plan', null, 0, 0, 0, ts, ts);
+      db.prepare(`INSERT INTO session_message (session_id,type,seq,data,time_created) VALUES (?,?,?,?,?)`)
+        .run(id, 'user', 1, JSON.stringify({ text }), ts);
+    }
+    await new Promise((r) => setTimeout(r, 120));
+    stop();
+    db.close();
+
+    expect(seen.filter((s) => s === 'opencode:ses_a:user_msg:Message A')).toHaveLength(1);
+    expect(seen.filter((s) => s === 'opencode:ses_b:user_msg:Message B')).toHaveLength(1);
+    expect(seen.filter((s) => s.includes('ses_seed'))).toEqual([]);
+  });
 });
