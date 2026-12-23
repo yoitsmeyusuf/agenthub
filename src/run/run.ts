@@ -1,11 +1,14 @@
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync, appendFileSync, readFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getAgent, type AgentDef } from '../agents/registry.js';
 import { resolveKey } from '../agents/secrets.js';
 import { claudeProjectDirName, claudeRoot, runDir as runDirPath } from '../paths.js';
 import { appendRun, countRuns, newRunId, readRuns, type RunRecord } from './store.js';
 import { appendFileBlocks, buildAgyArgs, buildOpencodeArgs } from './runners.js';
+import { appendEvent, channelFile, previousDone, readEvents, resolveTeam, TEAM_NAME_RE, teamNameOf, teamState } from '../team/channel.js';
+import { buildPreamble } from '../team/preamble.js';
 
 export interface RunOptions {
   agent: string;
@@ -17,6 +20,14 @@ export interface RunOptions {
   files?: string[];
   timeoutMs?: number;
   runId?: string;
+  team?: string;
+  teamNew?: boolean;
+  teamId?: string;
+  role?: string;
+  parentRun?: string;
+  depth?: number;
+  managed?: string[];
+  maxDepth?: number;
 }
 
 export interface RunResult {
@@ -27,6 +38,8 @@ export interface RunResult {
 
 export interface RunDeps {
   spawn?: typeof import('node:child_process').spawn;
+  spawnSync?: typeof import('node:child_process').spawnSync;
+  checkAgyMcp?: () => boolean;
   fetch?: typeof fetch;
   now?: () => number;
 }
@@ -96,6 +109,45 @@ function findConversationId(value: unknown): string | undefined {
   return undefined;
 }
 
+function resolveParent(cwd: string, parentRunId?: string): { id?: string; link: 'exact' | 'inferred' | 'none' } {
+  if (parentRunId) {
+    const parentRun = readRuns().find((r) => r.runId === parentRunId);
+    if (parentRun?.parentClaudeSession) {
+      return {
+        id: parentRun.parentClaudeSession,
+        link: parentRun.parentLink === 'none' ? 'exact' : parentRun.parentLink,
+      };
+    }
+  }
+  return inferParent(cwd);
+}
+
+function opencodeTeamEnv(runId: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, AGENTHUB_RUN_ID: runId };
+  let config: Record<string, unknown> = {};
+  if (process.env.OPENCODE_CONFIG_CONTENT) {
+    try {
+      const parsed: unknown = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        config = parsed as Record<string, unknown>;
+      }
+    } catch {}
+  }
+  const cliJs = fileURLToPath(new URL('../cli.js', import.meta.url));
+  const mcp = {
+    type: 'local',
+    command: [process.execPath, cliJs, 'mcp'],
+    environment: { AGENTHUB_RUN_ID: runId },
+  };
+  const oldMcp = config.mcp;
+  config = { ...config, mcp: {
+    ...(oldMcp && typeof oldMcp === 'object' && !Array.isArray(oldMcp) ? oldMcp as Record<string, unknown> : {}),
+    agenthub: mcp,
+  } };
+  env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
+  return env;
+}
+
 interface ChildResult {
   output: string;
   exitCode: number;
@@ -115,10 +167,11 @@ function runChild(
   deps: RunDeps,
   eventsFile: string,
   source: 'opencode' | 'agy',
+  env?: NodeJS.ProcessEnv,
 ): Promise<ChildResult> {
   const spawner = deps.spawn ?? spawn;
   return new Promise((resolve) => {
-    const child = spawner(command, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawner(command, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], ...(env ? { env } : {}) });
     let stdout = '';
     let stderr = '';
     let parsedOutput = '';
@@ -238,7 +291,17 @@ export function preflightRun(o: RunOptions, now: number): PreflightResult {
   const cont = resolveContinueSession(o.continueOf);
   if (cont.error) return { ok: false, exitCode: 2, output: cont.error };
 
-  const parent = inferParent(o.cwd);
+  if (o.teamId) {
+    if (!existsSync(channelFile(o.cwd, o.teamId))) {
+      return { ok: false, exitCode: 2, output: `unknown team instance "${o.teamId}"` };
+    }
+  } else if (o.team) {
+    if (!TEAM_NAME_RE.test(o.team)) {
+      return { ok: false, exitCode: 2, output: `invalid team name "${o.team}" (use a-z, 0-9, -)` };
+    }
+  }
+
+  const parent = resolveParent(o.cwd, o.parentRun);
   const counts = countRuns(agent, parent.id, now);
   if (agent.limits.perSession !== undefined && parent.id && counts.session >= agent.limits.perSession) {
     const runId = newRunId();
@@ -291,6 +354,12 @@ export function startBackground(
   if (o.continueOf) args.push('--continue', o.continueOf);
   for (const file of o.files ?? []) args.push('--file', file);
   if (o.timeoutMs !== undefined) args.push('--timeout', String(o.timeoutMs));
+  if (o.team) args.push('--team', o.team);
+  if (o.teamNew) args.push('--team-new');
+  if (o.teamId) args.push('--team-id', o.teamId);
+  if (o.role) args.push('--role', o.role);
+  if (o.parentRun) args.push('--parent-run', o.parentRun);
+  if (o.depth !== undefined) args.push('--depth', String(o.depth));
   args.push('--_runId', runId);
 
   const spawner = deps?.spawn ?? spawn;
@@ -309,6 +378,7 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
   let parent: { id?: string; link: 'exact' | 'inferred' | 'none' };
   let continueSessionId: string | undefined;
   let runId: string;
+  let existingHasTeam = false;
 
   if (o.runId) {
     if (!RUN_ID_RE.test(o.runId)) {
@@ -321,9 +391,10 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
     }
     agent = found;
     const existing = readRuns().find((r) => r.runId === runId);
+    existingHasTeam = Boolean(existing?.team);
     parent = existing
       ? { id: existing.parentClaudeSession, link: existing.parentLink }
-      : inferParent(o.cwd);
+      : resolveParent(o.cwd, o.parentRun);
     startTs = existing?.ts ?? now;
     const cont = resolveContinueSession(o.continueOf);
     if (cont.error) return { runId: '', exitCode: 2, output: cont.error };
@@ -359,6 +430,21 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
     runId = newRunId();
   }
 
+  let teamId: string | undefined;
+  let teamStartedAt = 0;
+  let lastEventTs = 0;
+  if (o.team || o.teamId) {
+    try {
+      teamId = o.teamId
+        ? resolveTeam(o.cwd, o.team ?? teamNameOf(o.teamId), { teamId: o.teamId, now })
+        : resolveTeam(o.cwd, o.team!, { forceNew: o.teamNew, now });
+    } catch (err) {
+      return { runId: '', exitCode: 2, output: err instanceof Error ? err.message : String(err) };
+    }
+    teamStartedAt = deps.now ? deps.now() : Date.now();
+    lastEventTs = teamStartedAt;
+  }
+
   const dir = runDirPath(runId);
   mkdirSync(dir, { recursive: true });
   const eventsFile = join(dir, 'events.jsonl');
@@ -367,10 +453,13 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
 
   const running: RunRecord = {
     runId, ts: startTs, cwd: o.cwd, agent: o.agent, agentType: agent.type,
-    parentClaudeSession: parent.id, parentLink: parent.link, task: o.task, status: 'running',
+    parentClaudeSession: parent.id, parentLink: parent.link,
+    task: o.task, status: 'running',
     continueOf: o.continueOf, outputFile, eventsFile,
+    ...(teamId ? { team: teamId, depth: o.depth ?? 0, parentRun: o.parentRun, managed: o.managed, maxDepth: o.maxDepth } : {}),
+    ...(o.role ? { role: o.role } : {}),
   };
-  if (!o.runId) appendRun(running);
+  if (!o.runId || (teamId && !existingHasTeam)) appendRun(running);
 
   let task = o.task;
   let output = '';
@@ -381,6 +470,53 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
   let timedOut = false;
   const timeoutMs = o.timeoutMs ?? defaultTimeout(agent, o.readOnly);
 
+  let teamHasTools = false;
+  if (teamId) {
+    const joinedEv = appendEvent(o.cwd, {
+      teamId,
+      runId,
+      agent: o.agent,
+      kind: 'joined',
+      role: o.role,
+      text: o.task.slice(0, 4000),
+      ts: teamStartedAt,
+    });
+    if (joinedEv.ts > lastEventTs) lastEventTs = joinedEv.ts;
+
+    const state = teamState(o.cwd, teamId, teamStartedAt);
+    const previous = previousDone(o.cwd, o.team ?? teamNameOf(teamId), teamId);
+    let hasTools = agent.type === 'opencode' || agent.type === 'agy';
+    if (agent.type === 'agy') {
+      let registered = false;
+      if (deps.checkAgyMcp) {
+        registered = deps.checkAgyMcp();
+      } else {
+        try {
+          const syncSpawner = deps.spawnSync ?? spawnSync;
+          const list = syncSpawner('agy', ['mcp', 'list'], { encoding: 'utf8' });
+          const listed = `${list.stdout ?? ''}\n${list.stderr ?? ''}`;
+          registered = !list.error && listed.includes('agenthub');
+        } catch {}
+      }
+      if (!registered) {
+        process.stderr.write("agy: agenthub MCP not registered; run 'agenthub setup agy'\n");
+        hasTools = false;
+      }
+    }
+    if (agent.type === 'openai-compatible' || agent.type === 'anthropic') hasTools = false;
+    teamHasTools = hasTools;
+
+    const managed = (o.managed ?? []).map((name) => ({
+      name,
+      description: getAgent(name, o.cwd)?.description ?? name,
+    }));
+    task = buildPreamble(state, { runId, agent: o.agent, role: o.role }, {
+      previous,
+      managed,
+      hasTools,
+    }) + task;
+  }
+
   try {
     if (agent.type === 'opencode') {
       childSource = 'opencode';
@@ -390,16 +526,16 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
         argsBase.splice(argsBase.length - 1, 1);
         for (const file of o.files) argsBase.push('-f', file);
         argsBase.push(final);
-        const r = await runChild('opencode', argsBase, o.cwd, timeoutMs, deps, eventsFile, 'opencode');
+        const r = await runChild('opencode', argsBase, o.cwd, timeoutMs, deps, eventsFile, 'opencode', teamId ? opencodeTeamEnv(runId) : undefined);
         output = r.output; exitCode = r.exitCode; childSessionId = r.childSessionId; tokens = r.tokens; timedOut = r.timedOut;
       } else {
-        const r = await runChild('opencode', buildOpencodeArgs(agent, task, runId, { readOnly: o.readOnly, continueOf: continueSessionId }), o.cwd, timeoutMs, deps, eventsFile, 'opencode');
+        const r = await runChild('opencode', buildOpencodeArgs(agent, task, runId, { readOnly: o.readOnly, continueOf: continueSessionId }), o.cwd, timeoutMs, deps, eventsFile, 'opencode', teamId ? opencodeTeamEnv(runId) : undefined);
         output = r.output; exitCode = r.exitCode; childSessionId = r.childSessionId; tokens = r.tokens; timedOut = r.timedOut;
       }
     } else if (agent.type === 'agy') {
       childSource = 'agy';
       task = appendFileBlocks(task, o.files ?? []);
-      const r = await runChild('agy', buildAgyArgs(agent, task, { readOnly: o.readOnly, continueOf: continueSessionId }), o.cwd, timeoutMs, deps, eventsFile, 'agy');
+      const r = await runChild('agy', buildAgyArgs(agent, task, { readOnly: o.readOnly, continueOf: continueSessionId, team: teamHasTools }), o.cwd, timeoutMs, deps, eventsFile, 'agy');
       output = r.output; exitCode = r.exitCode; childSessionId = r.childSessionId; tokens = r.tokens; timedOut = r.timedOut;
       const parsedEmpty = r.parsedResponse === undefined || r.parsedResponse.trim() === '';
       const missingResult = !r.sawResult || parsedEmpty;
@@ -458,6 +594,42 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
     ...(timedOut ? { error: 'timeout' } : {}),
   };
   appendRun(final);
-  const footer = `[agenthub run ${runId} · ${o.agent} · ${success ? 'succeeded' : 'failed'}]`;
+
+  let footerSuffix = '';
+  if (teamId) {
+    const teamEvents = readEvents(o.cwd, teamId);
+    for (const ev of teamEvents) {
+      if (ev.ts > lastEventTs) lastEventTs = ev.ts;
+    }
+    const nextEventTs = (): number => {
+      const t = deps.now ? deps.now() : Date.now();
+      lastEventTs = Math.max(lastEventTs + 1, t);
+      return lastEventTs;
+    };
+    const explicitDone = teamEvents.some((e) => e.kind === 'done' && e.runId === runId);
+    if (!explicitDone) {
+      appendEvent(o.cwd, {
+        teamId, runId, agent: o.agent, kind: 'done',
+        summary: output.slice(0, 1000), auto: true, ts: nextEventTs(),
+      });
+    }
+    const state = teamState(o.cwd, teamId, endedAt);
+    const paths = state.claims.filter((c) => c.runId === runId).map((c) => c.path);
+    if (paths.length) {
+      appendEvent(o.cwd, { teamId, runId, agent: o.agent, kind: 'release', paths, ts: nextEventTs() });
+    }
+    appendEvent(o.cwd, {
+      teamId, runId, agent: o.agent, kind: 'left',
+      status: success ? 'succeeded' : 'failed', ts: nextEventTs(),
+    });
+
+    const orchestratorMessages = readEvents(o.cwd, teamId)
+      .filter((e) => e.kind === 'message' && e.to === 'orchestrator' && e.ts >= teamStartedAt);
+    if (orchestratorMessages.length) {
+      footerSuffix = ` · ${orchestratorMessages.length} mesaj orchestrator'a (agenthub team read ${teamId})`;
+    }
+  }
+
+  const footer = `[agenthub run ${runId} · ${o.agent} · ${success ? 'succeeded' : 'failed'}${footerSuffix}]`;
   return { runId, exitCode: success ? 0 : 1, output: output ? `${output}\n${footer}` : footer };
 }

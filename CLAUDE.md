@@ -149,6 +149,10 @@ Bu bölüm otomatik üretilir (`agenthub agent ...` ile düzenle, elle değişti
 | agy:flash | agy | agy fast read-only research & review | - |
 | agy:pro | agy | agy deep read-only reasoning & analysis | - |
 | agy:edit | agy | agy file editing agent | - |
+| copilot:build | opencode (github-copilot/auto) | OpenCode build agent on GitHub Copilot auto model | - |
+| copilot:plan | opencode (github-copilot/auto) | OpenCode read-only agent on GitHub Copilot auto model | - |
+
+- **copilot:build**: OpenCode ücretsiz modelinin kotası dolunca opencode:build yerine bunu kullan
 
 Çağrı: `agenthub run <ajan> [--read-only] [--bg] "<görev>"`
 <!-- agenthub:agents:end -->

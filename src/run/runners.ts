@@ -20,7 +20,7 @@ export function buildOpencodeArgs(
 export function buildAgyArgs(
   agent: AgentDef,
   task: string,
-  opts: { readOnly?: boolean; continueOf?: string },
+  opts: { readOnly?: boolean; continueOf?: string; team?: boolean },
 ): string[] {
   const mode = opts.readOnly || agent.agyMode === 'read-only' ? 'plan' : 'accept-edits';
   const args = ['--output-format', 'stream-json', '--mode', mode];
@@ -33,9 +33,12 @@ export function buildAgyArgs(
   const model = process.env[envKey];
   if (model) args.push('--model', model);
   if (opts.continueOf) args.push('--conversation', opts.continueOf);
+  // Headless agy auto-denies MCP tools; allow only the agenthub broker, for this session only.
+  if (opts.team) args.push('--settings', JSON.stringify({ permissions: { allow: ['mcp(agenthub/*)'] } }));
+  const teamTools = opts.team ? ' and the agenthub team MCP tools' : '';
   const prompt = mode === 'accept-edits'
-    ? `Edit files only; do not run shell commands. ${task}`
-    : `Use only file read/search tools; do not run shell commands. ${task}`;
+    ? `Edit files${teamTools ? ' and use the agenthub team MCP tools' : ' only'}; do not run shell commands. ${task}`
+    : `Use only file read/search tools${teamTools}; do not run shell commands. ${task}`;
   args.push('-p', prompt);
   return args;
 }

@@ -13,6 +13,12 @@ export function registerRunCommands(program: Command): void {
     .option('--bg', 'run in background')
     .option('--file <file>', 'append file contents (repeatable)', (value: string, previous: string[] = []) => [...previous, value])
     .option('--timeout <ms>', 'timeout in milliseconds')
+    .option('--team <name>', 'join or create a team instance')
+    .option('--team-new', 'force creation of a new team instance')
+    .option('--team-id <id>', 'join an existing team instance')
+    .option('--role <text>', 'role in the team')
+    .option('--parent-run <runId>', 'parent run for ask_agent')
+    .option('--depth <n>', 'ask_agent nesting depth')
     .option('--_runId <runId>', 'internal background run id', '')
     .action(async (agentName: string, task: string, opts: any) => {
       const options: RunOptions = {
@@ -24,6 +30,12 @@ export function registerRunCommands(program: Command): void {
         background: opts.bg,
         files: opts.file,
         timeoutMs: opts.timeout ? Number(opts.timeout) : undefined,
+        team: opts.team,
+        teamNew: opts.teamNew,
+        teamId: opts.teamId,
+        role: opts.role,
+        parentRun: opts.parentRun,
+        depth: opts.depth !== undefined ? Number(opts.depth) : undefined,
       };
       const result = opts.bg && !opts._runId
         ? startBackground(options)
