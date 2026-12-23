@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,8 +32,13 @@ export interface RunOptions {
 
 export interface RunResult {
   runId: string;
-  exitCode: 0 | 1 | 2 | 3;
+  exitCode: number;
   output: string;
+}
+
+export interface SignalSource {
+  on(signal: NodeJS.Signals, listener: () => void): unknown;
+  off(signal: NodeJS.Signals, listener: () => void): unknown;
 }
 
 export interface RunDeps {
@@ -44,6 +49,8 @@ export interface RunDeps {
   ensureOpencodeService?: () => void;
   fetch?: typeof fetch;
   now?: () => number;
+  /** Signal source for graceful cancellation; defaults to the current process. */
+  signalSource?: SignalSource;
 }
 
 export interface RunPreflight {
@@ -185,6 +192,7 @@ function runChild(
   eventsFile: string,
   source: 'opencode' | 'agy',
   env?: NodeJS.ProcessEnv,
+  onChild?: (child: ChildProcess, cancel: () => void) => void,
 ): Promise<ChildResult> {
   const spawner = deps.spawn ?? spawn;
   return new Promise((resolve) => {
@@ -252,11 +260,18 @@ function runChild(
       }
     };
 
+    let finished = false;
+    const finish = (result: ChildResult) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      flushPending();
+      resolve(result);
+    };
     const timer = setTimeout(() => {
       timedOut = true;
       try { child.kill('SIGKILL'); } catch {}
-      flushPending();
-      resolve({ output: parsedOutput || stderr || stdout || 'timeout', exitCode: 1, timedOut: true, childSessionId, tokens, sawResult, rawText: stderr || stdout, parsedResponse });
+      finish({ output: parsedOutput || stderr || stdout || 'timeout', exitCode: 1, timedOut: true, childSessionId, tokens, sawResult, rawText: stderr || stdout, parsedResponse });
     }, timeoutMs);
 
     child.stdout?.on('data', (chunk: Buffer | string) => {
@@ -268,14 +283,10 @@ function runChild(
     });
     child.stderr?.on('data', (chunk: Buffer | string) => { stderr += String(chunk); });
     child.on('error', (err) => {
-      clearTimeout(timer);
-      flushPending();
-      resolve({ output: err.message || stderr, exitCode: 1, timedOut: false, sawResult, rawText: stderr || stdout, parsedResponse });
+      finish({ output: err.message || stderr, exitCode: 1, timedOut: false, sawResult, rawText: stderr || stdout, parsedResponse });
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
-      flushPending();
-      resolve({
+      finish({
         output: parsedOutput || (stderr || stdout),
         exitCode: timedOut || failed ? 1 : (code ?? 1),
         timedOut,
@@ -286,6 +297,16 @@ function runChild(
         parsedResponse,
       });
     });
+    onChild?.(child, () => finish({
+      output: parsedOutput || stderr || stdout,
+      exitCode: 1,
+      timedOut: false,
+      childSessionId,
+      tokens,
+      sawResult,
+      rawText: stderr || stdout,
+      parsedResponse,
+    }));
   });
 }
 
@@ -364,7 +385,6 @@ export function startBackground(
     parentClaudeSession: ctx.parentClaudeSession, parentLink: ctx.parentLink, task: o.task, status: 'running',
     continueOf: o.continueOf, outputFile, eventsFile,
   };
-  appendRun(running);
 
   const args = [process.argv[1], 'run', o.agent, o.task];
   if (o.readOnly) args.push('--read-only');
@@ -383,6 +403,7 @@ export function startBackground(
 
   const spawner = deps?.spawn ?? spawn;
   const child = spawner(process.execPath, args, { detached: true, stdio: 'ignore', cwd: o.cwd, env: process.env });
+  appendRun({ ...running, ...(child.pid !== undefined ? { pid: child.pid } : {}) });
   child.unref?.();
   return { runId, exitCode: 0, output: runId };
 }
@@ -473,7 +494,7 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
   const running: RunRecord = {
     runId, ts: startTs, cwd: o.cwd, agent: o.agent, agentType: agent.type,
     parentClaudeSession: parent.id, parentLink: parent.link,
-    task: o.task, status: 'running',
+    task: o.task, status: 'running', pid: process.pid,
     continueOf: o.continueOf, outputFile, eventsFile,
     ...(teamId ? { team: teamId, depth: o.depth ?? 0, parentRun: o.parentRun, managed: o.managed, maxDepth: o.maxDepth } : {}),
     ...(o.role ? { role: o.role } : {}),
@@ -536,6 +557,33 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
     }) + task;
   }
 
+  const signalSource = deps.signalSource ?? process;
+  let receivedSignal: NodeJS.Signals | undefined;
+  let activeChild: ChildProcess | undefined;
+  let activeCancel: (() => void) | undefined;
+  let activeAbort: (() => void) | undefined;
+  const onSignal = (signal: NodeJS.Signals) => {
+    if (receivedSignal) return;
+    receivedSignal = signal;
+    try { activeChild?.kill('SIGTERM'); } catch {}
+    activeCancel?.();
+    activeAbort?.();
+  };
+  const signalListeners = new Map<NodeJS.Signals, () => void>();
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+    const listener = () => onSignal(signal);
+    signalListeners.set(signal, listener);
+    signalSource.on(signal, listener);
+  }
+  const trackChild = (child: ChildProcess, cancel: () => void) => {
+    activeChild = child;
+    activeCancel = cancel;
+    if (receivedSignal) {
+      try { child.kill('SIGTERM'); } catch {}
+      cancel();
+    }
+  };
+
   try {
     if (agent.type === 'opencode') {
       (deps.ensureOpencodeService ?? (deps.spawn ? () => {} : ensureOpencodeService))();
@@ -546,16 +594,16 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
         argsBase.splice(argsBase.length - 1, 1);
         for (const file of o.files) argsBase.push('-f', file);
         argsBase.push(final);
-        const r = await runChild('opencode', argsBase, o.cwd, timeoutMs, deps, eventsFile, 'opencode', teamId ? opencodeTeamEnv(runId) : undefined);
+        const r = await runChild('opencode', argsBase, o.cwd, timeoutMs, deps, eventsFile, 'opencode', teamId ? opencodeTeamEnv(runId) : undefined, trackChild);
         output = r.output; exitCode = r.exitCode; childSessionId = r.childSessionId; tokens = r.tokens; timedOut = r.timedOut;
       } else {
-        const r = await runChild('opencode', buildOpencodeArgs(agent, task, runId, { readOnly: o.readOnly, continueOf: continueSessionId }), o.cwd, timeoutMs, deps, eventsFile, 'opencode', teamId ? opencodeTeamEnv(runId) : undefined);
+        const r = await runChild('opencode', buildOpencodeArgs(agent, task, runId, { readOnly: o.readOnly, continueOf: continueSessionId }), o.cwd, timeoutMs, deps, eventsFile, 'opencode', teamId ? opencodeTeamEnv(runId) : undefined, trackChild);
         output = r.output; exitCode = r.exitCode; childSessionId = r.childSessionId; tokens = r.tokens; timedOut = r.timedOut;
       }
     } else if (agent.type === 'agy') {
       childSource = 'agy';
       task = appendFileBlocks(task, o.files ?? []);
-      const r = await runChild('agy', buildAgyArgs(agent, task, { readOnly: o.readOnly, continueOf: continueSessionId, team: teamHasTools }), o.cwd, timeoutMs, deps, eventsFile, 'agy', teamId ? { ...process.env, AGENTHUB_RUN_ID: runId } : undefined);
+      const r = await runChild('agy', buildAgyArgs(agent, task, { readOnly: o.readOnly, continueOf: continueSessionId, team: teamHasTools }), o.cwd, timeoutMs, deps, eventsFile, 'agy', teamId ? { ...process.env, AGENTHUB_RUN_ID: runId } : undefined, trackChild);
       output = r.output; exitCode = r.exitCode; childSessionId = r.childSessionId; tokens = r.tokens; timedOut = r.timedOut;
       const parsedEmpty = r.parsedResponse === undefined || r.parsedResponse.trim() === '';
       const missingResult = !r.sawResult || parsedEmpty;
@@ -571,6 +619,7 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
       task = appendFileBlocks(task, o.files ?? []);
       const fetchFn = deps.fetch ?? fetch;
       const controller = new AbortController();
+      activeAbort = () => controller.abort();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       let response: Response;
       try {
@@ -588,7 +637,10 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
             body: JSON.stringify({ model: agent.model, messages: [{ role: 'user', content: task }] }), signal: controller.signal,
           });
         }
-      } finally { clearTimeout(timer); }
+      } finally {
+        clearTimeout(timer);
+        activeAbort = undefined;
+      }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json() as any;
       if (agent.type === 'anthropic') {
@@ -605,13 +657,20 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
     exitCode = 1;
   }
 
+  for (const [signal, listener] of signalListeners) signalSource.off(signal, listener);
+  if (receivedSignal) {
+    output = 'killed';
+    exitCode = receivedSignal === 'SIGINT' ? 130 : receivedSignal === 'SIGTERM' ? 143 : 129;
+    timedOut = false;
+  }
+
   writeFileSync(outputFile, output, 'utf8');
   const success = exitCode === 0;
   const endedAt = deps.now ? deps.now() : Date.now();
   const final: RunRecord = {
-    ...running, status: success ? 'succeeded' : 'failed', exitCode: success ? 0 : 1,
+    ...running, status: success ? 'succeeded' : 'failed', exitCode: success ? 0 : exitCode,
     endedAt, childSource, childSessionId, tokens,
-    ...(timedOut ? { error: 'timeout' } : {}),
+    ...(receivedSignal ? { error: 'killed' } : timedOut ? { error: 'timeout' } : {}),
   };
   appendRun(final);
 
@@ -656,5 +715,5 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
   }
 
   const footer = `[agenthub run ${runId} · ${o.agent} · ${success ? 'succeeded' : 'failed'}${footerSuffix}]`;
-  return { runId, exitCode: success ? 0 : 1, output: output ? `${output}\n${footer}` : footer };
+  return { runId, exitCode, output: output ? `${output}\n${footer}` : footer };
 }

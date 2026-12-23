@@ -1,7 +1,67 @@
 import type { Command } from 'commander';
+import { summarize } from '../model.js';
+import { appendRun, isStale, readRuns, type RunRecord } from '../run/store.js';
 import { runAgent, startBackground, type RunOptions } from '../run/run.js';
-import { registerStatusCommand } from './status.js';
 import { registerResultCommand } from './result.js';
+
+function formatAge(ts: number, now: number): string {
+  const seconds = Math.max(0, Math.floor((now - ts) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+function formatLifecycleStatus(runs: RunRecord[], now: number): string {
+  const rows = [
+    ['RUN', 'AGENT', 'STATUS', 'AGE', 'TASK'],
+    ...runs.slice(0, 20).map((r) => [
+      r.runId,
+      r.agent,
+      r.status === 'running' && isStale(r, now) ? 'running (stale)' : r.status,
+      formatAge(r.ts, now),
+      summarize(r.task, 60),
+    ]),
+  ];
+  const widths = [0, 1, 2, 3, 4].map((i) => Math.max(...rows.map((row) => row[i]!.length)));
+  return rows.map((row) => row.map((cell, i) => (i === 4 ? cell : cell.padEnd(widths[i]!))).join('  ').trimEnd()).join('\n');
+}
+
+function registerLifecycleStatus(program: Command): void {
+  program.command('status')
+    .argument('[runId]', 'run id')
+    .option('--prune-stale', 'mark stale running records as failed')
+    .action((runId?: string, opts?: { pruneStale?: boolean }) => {
+      let runs = readRuns();
+      const now = Date.now();
+      let pruned = 0;
+      if (opts?.pruneStale) {
+        const candidates = runs.filter((r) =>
+          (runId ? r.runId === runId : r.cwd === process.cwd()) && isStale(r, now),
+        );
+        for (const r of candidates) {
+          appendRun({ ...r, status: 'failed', error: 'stale', exitCode: 1, endedAt: now });
+        }
+        pruned = candidates.length;
+        runs = readRuns();
+      }
+      if (runId) {
+        const r = runs.find((x) => x.runId === runId);
+        if (!r) {
+          console.error(`unknown run "${runId}"`);
+          process.exitCode = 2;
+          return;
+        }
+        console.log(JSON.stringify(r, null, 2));
+      } else {
+        const list = runs.filter((r) => r.cwd === process.cwd()).sort((a, b) => b.ts - a.ts);
+        console.log(formatLifecycleStatus(list, now));
+      }
+      if (opts?.pruneStale) console.log(`pruned ${pruned} stale run(s)`);
+    });
+}
 
 export function registerRunCommands(program: Command): void {
   program
@@ -48,6 +108,6 @@ export function registerRunCommands(program: Command): void {
       process.exitCode = result.exitCode;
     });
 
-  registerStatusCommand(program);
+  registerLifecycleStatus(program);
   registerResultCommand(program);
 }

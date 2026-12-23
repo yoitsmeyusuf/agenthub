@@ -16,6 +16,8 @@ export interface RunRecord {
   parentLink: 'exact' | 'inferred' | 'none';
   task: string;
   status: RunStatus;
+  /** PID of the agenthub process responsible for a running record. */
+  pid?: number;
   exitCode?: number;
   endedAt?: number;
   childSource?: 'opencode' | 'agy';
@@ -36,6 +38,25 @@ export interface RunRecord {
   /** Max ask_agent depth for the team (default 2). */
   maxDepth?: number;
   role?: string;
+}
+
+const STALE_AFTER_MS = 6 * 60 * 60 * 1000;
+
+export function isStale(
+  r: RunRecord,
+  now = Date.now(),
+  alive: (pid: number) => boolean = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+    }
+  },
+): boolean {
+  if (r.status !== 'running') return false;
+  if (r.pid !== undefined) return !alive(r.pid);
+  return now - r.ts > STALE_AFTER_MS;
 }
 
 export function newRunId(): string {
