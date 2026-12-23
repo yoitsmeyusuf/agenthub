@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleRequest, serveStdio, type BrokerDeps } from '../../src/team/mcp.js';
-import { appendEvent } from '../../src/team/channel.js';
+import { appendEvent, readEvents } from '../../src/team/channel.js';
 import { appendRun, type RunRecord } from '../../src/run/store.js';
 
 const savedEnv = { ...process.env };
@@ -101,6 +101,32 @@ describe('team MCP broker', () => {
     expect(resultText(valid)).toContain('ev_');
   });
 
+  it('uses AGENTHUB_RUN_ID as the caller identity and rejects a different argument run_id', async () => {
+    addMember('run_env', 'opencode:build');
+    addMember('run_arg', 'agy:pro');
+    const brokerDeps = deps();
+    brokerDeps.env = { ...process.env, AGENTHUB_RUN_ID: 'run_env' };
+
+    const response = await callTool('team_post', {
+      run_id: 'run_arg', text: 'must not post as another member',
+    }, brokerDeps);
+
+    expect(response?.result?.isError).toBe(true);
+    expect(resultText(response)).toContain('run_id mismatch');
+  });
+
+  it('rejects a run whose latest append-only record is no longer running', async () => {
+    addMember('run_finished', 'opencode:build');
+    appendRun(record({ runId: 'run_finished', status: 'succeeded', endedAt: now + 1 }));
+
+    const response = await callTool('team_post', {
+      run_id: 'run_finished', text: 'must not post from a finished run',
+    });
+
+    expect(response?.result?.isError).toBe(true);
+    expect(resultText(response)).toContain('run "run_finished" is not running');
+  });
+
   it('lets another member read a post but excludes the poster own message', async () => {
     addMember('run_poster', 'opencode:build');
     addMember('run_reader', 'agy:pro');
@@ -113,6 +139,8 @@ describe('team MCP broker', () => {
 
     const readerView = await callTool('team_read', { run_id: 'run_reader' }, brokerDeps);
     expect(resultText(readerView)).toContain('the shared update');
+    expect(resultText(readerView)).toContain('agy:pro');
+    expect(resultText(readerView)).not.toContain('run_poster');
 
     const posterView = await callTool('team_read', { run_id: 'run_poster' }, brokerDeps);
     expect(resultText(posterView)).not.toContain('the shared update');
@@ -157,6 +185,34 @@ describe('team MCP broker', () => {
     expect(limitedRunAgent).toHaveBeenCalledTimes(1);
     expect(limitError?.result?.isError).toBe(true);
     expect(resultText(limitError)).toContain('limit reached');
+  });
+
+  it('allows only one in-flight ask_agent call per run and correlates its answer', async () => {
+    addMember('run_single_ask', 'opencode:build');
+    let finishRun!: (value: { runId: string; exitCode: 0; output: string }) => void;
+    const runAgent = vi.fn(() => new Promise<{ runId: string; exitCode: 0; output: string }>((resolve) => {
+      finishRun = resolve;
+    }));
+    const brokerDeps = deps(runAgent);
+
+    const firstCall = callTool('ask_agent', {
+      run_id: 'run_single_ask', agent: 'agy:flash', task: 'first task',
+    }, brokerDeps);
+    const secondCall = await callTool('ask_agent', {
+      run_id: 'run_single_ask', agent: 'agy:flash', task: 'concurrent task',
+    }, brokerDeps);
+
+    expect(secondCall?.result?.isError).toBe(true);
+    expect(resultText(secondCall)).toContain('run "run_single_ask" already has an ask_agent call in flight');
+    expect(runAgent).toHaveBeenCalledTimes(1);
+
+    finishRun({ runId: 'child_run', exitCode: 0, output: 'first result' });
+    await firstCall;
+    const events = readEvents(cwd, teamId).filter((event) => event.runId === 'run_single_ask');
+    const ask = events.find((event) => event.kind === 'ask') as (typeof events)[number] & { askId?: string };
+    const answer = events.find((event) => event.kind === 'answer') as (typeof events)[number] & { askId?: string };
+    expect(ask.askId).toBeTruthy();
+    expect(answer.askId).toBe(ask.askId);
   });
 
   it('does not ask an ad-hoc team to run a write-capable agent', async () => {

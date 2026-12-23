@@ -3,7 +3,7 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { Command } from 'commander';
-import { appendEvent, channelFile, readEvents, resolveTeam, teamNameOf, teamState, teamsDir, type TeamEvent, type TeamState } from '../team/channel.js';
+import { TEAM_ID_RE, appendEvent, channelFile, readEvents, resolveTeam, teamNameOf, teamState, teamsDir, type TeamEvent, type TeamState } from '../team/channel.js';
 import { loadTeamFile } from '../team/load.js';
 import type { TeamDef, TeamMemberDef } from '../team/define.js';
 import { handleRequest, type BrokerDeps } from '../team/mcp.js';
@@ -113,7 +113,7 @@ export async function runTeam(def: TeamDef, cwd: string, deps: RunTeamDeps = {})
 }
 
 function latestTeamId(cwd: string, value: string): string {
-  if (existsSync(channelFile(cwd, value))) return value;
+  if (TEAM_ID_RE.test(value) && existsSync(channelFile(cwd, value))) return value;
   const dir = teamsDir(cwd);
   if (existsSync(dir)) {
     const matches = readdirSync(dir)

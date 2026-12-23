@@ -1,11 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import {
   newTeamId, resolveTeam, appendEvent, readEvents, teamState, previousDone,
-  channelFile, serializeEvent, findTeamOfRun, MAX_LINE_BYTES,
+  channelFile, serializeEvent, findTeamOfRun, assertTeamId, teamsDir,
+  TEAM_ID_RE, MAX_LINE_BYTES,
 } from '../../src/team/channel.js';
 import { appendRun } from '../../src/run/store.js';
 
@@ -109,5 +110,33 @@ describe('team channel', () => {
     appendRun({ runId: 'run_t', ts: t0, cwd, agent: 'a', agentType: 'opencode', parentLink: 'none', task: 'x', status: 'running', team: 'p-202612221930' });
     expect(findTeamOfRun('run_t')).toEqual({ cwd, teamId: 'p-202612221930' });
     expect(findTeamOfRun('run_none')).toBeUndefined();
+  });
+
+  it('accepts valid team ids in assertTeamId and channelFile', () => {
+    for (const id of ['smoke-202612230809', 'smoke-202612230809-2']) {
+      expect(TEAM_ID_RE.test(id)).toBe(true);
+      expect(() => assertTeamId(id)).not.toThrow();
+      expect(channelFile(cwd, id)).toBe(resolve(teamsDir(cwd), `${id}.jsonl`));
+    }
+  });
+
+  it('rejects invalid or path-traversal team ids across channel helpers', () => {
+    for (const bad of ['../../runs', 'a/b', '', 'Smoke-202612230809']) {
+      expect(TEAM_ID_RE.test(bad)).toBe(false);
+      expect(() => assertTeamId(bad)).toThrow(`invalid team id "${bad}"`);
+      expect(() => channelFile(cwd, bad)).toThrow(`invalid team id "${bad}"`);
+      expect(() => readEvents(cwd, bad)).toThrow(`invalid team id "${bad}"`);
+      expect(() => teamState(cwd, bad)).toThrow(`invalid team id "${bad}"`);
+      expect(() => resolveTeam(cwd, 'smoke', { teamId: bad })).toThrow(`invalid team id "${bad}"`);
+    }
+  });
+
+  it('appendEvent rejects invalid team id without creating any file', () => {
+    for (const bad of ['../../runs', 'a/b', '', 'Smoke-202612230809']) {
+      expect(() => appendEvent(cwd, { ...base(bad, 'run_1', 'a'), kind: 'message', text: 'x' }))
+        .toThrow(`invalid team id "${bad}"`);
+    }
+    expect(existsSync(join(tmp, 'runs.jsonl'))).toBe(false);
+    expect(existsSync(teamsDir(cwd))).toBe(false);
   });
 });

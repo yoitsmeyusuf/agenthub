@@ -2,6 +2,7 @@ import type { Command } from 'commander';
 import { summarize } from '../model.js';
 import { appendRun, isStale, readRuns, type RunRecord } from '../run/store.js';
 import { runAgent, startBackground, type RunOptions } from '../run/run.js';
+import { insideAgent } from '../run/guard.js';
 import { registerResultCommand } from './result.js';
 
 function formatAge(ts: number, now: number): string {
@@ -83,6 +84,14 @@ export function registerRunCommands(program: Command): void {
     .option('--max-depth <n>', 'max ask_agent depth for this team member')
     .option('--_runId <runId>', 'internal background run id', '')
     .action(async (agentName: string, task: string, opts: any) => {
+      if (!opts._runId) {
+        const reason = insideAgent();
+        if (reason) {
+          console.error(`agenthub: alt ajan içinden agenthub run çağrılamaz (${reason}). Ekipteysen ask_agent kullan.`);
+          process.exitCode = 2;
+          return;
+        }
+      }
       const options: RunOptions = {
         agent: agentName,
         task,
@@ -101,9 +110,16 @@ export function registerRunCommands(program: Command): void {
         managed: opts.managed,
         maxDepth: opts.maxDepth !== undefined ? Number(opts.maxDepth) : undefined,
       };
-      const result = opts.bg && !opts._runId
-        ? startBackground(options)
-        : await runAgent({ ...options, runId: opts._runId || undefined });
+      let result;
+      try {
+        result = opts.bg && !opts._runId
+          ? startBackground(options)
+          : await runAgent({ ...options, runId: opts._runId || undefined });
+      } catch (err) {
+        process.stderr.write(`agenthub: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.exitCode = 2;
+        return;
+      }
       process.stdout.write(result.output.endsWith('\n') ? result.output : result.output + '\n');
       process.exitCode = result.exitCode;
     });

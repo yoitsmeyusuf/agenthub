@@ -159,6 +159,7 @@ describe('team commands', () => {
       runId: 'run_from_env', agent: 'agy:edit', kind: 'message', text: 'environment post',
     });
 
+    delete process.env.AGENTHUB_RUN_ID; // env identity wins over --run-id (mismatch is an error)
     await program.parseAsync(['node', 'agenthub', 'team', 'tool', 'team_read', '--run-id', 'run_explicit']);
     expect(log.mock.calls.at(-1)?.[0]).toContain(`Team: ${teamId}`);
     expect(log).toHaveBeenCalledTimes(3);

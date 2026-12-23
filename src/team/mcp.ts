@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { getAgent, type AgentDef } from '../agents/registry.js';
 import { runAgent as defaultRunAgent } from '../run/run.js';
@@ -7,7 +8,6 @@ import {
   appendEvent,
   channelFile,
   DEFAULT_CLAIM_TTL_MS,
-  findTeamOfRun,
   readEvents,
   teamNameOf,
   teamState,
@@ -239,7 +239,7 @@ function formatEventLine(e: TeamEvent): string {
       body = `${e.to ? `-> ${e.to}: ` : ''}${e.text ?? ''}`;
       break;
     case 'answer':
-      body = `${e.childRunId ? `[${e.childRunId}] ` : ''}${e.text ?? ''}`;
+      body = e.text ?? '';
       break;
   }
   return `${formatHHMM(e.ts)} ${e.agent} ${e.kind}: ${oneLine(body)}`;
@@ -291,19 +291,46 @@ function resolveCaller(
   args: Record<string, unknown>,
   env: NodeJS.ProcessEnv,
 ): { ok: true; runId: string; run: RunRecord; cwd: string; teamId: string } | { ok: false; error: string } {
-  const rawId =
-    typeof args.run_id === 'string' && args.run_id.trim()
-      ? args.run_id.trim()
-      : (env.AGENTHUB_RUN_ID?.trim() ?? '');
+  const envId = env.AGENTHUB_RUN_ID?.trim();
+  const argId = typeof args.run_id === 'string' ? args.run_id.trim() : '';
+  if (env.AGENTHUB_RUN_ID !== undefined && argId && argId !== (envId ?? '')) {
+    return { ok: false, error: 'run_id mismatch' };
+  }
+  const rawId = env.AGENTHUB_RUN_ID !== undefined ? (envId ?? '') : argId;
   if (!rawId) {
     return { ok: false, error: 'missing run_id (pass run_id or set AGENTHUB_RUN_ID)' };
   }
-  const found = findTeamOfRun(rawId);
+
+  // readRuns collapses the append-only log to the latest record for each runId.
   const run = readRuns().find((r) => r.runId === rawId);
-  if (!found || !run) {
+  if (!run) {
     return { ok: false, error: `unknown run_id "${rawId}" (not started with agenthub run --team)` };
   }
-  return { ok: true, runId: rawId, run, cwd: found.cwd, teamId: found.teamId };
+  if (run.status !== 'running') {
+    return { ok: false, error: `run "${rawId}" is not running` };
+  }
+  if (!run.team) {
+    return { ok: false, error: `unknown run_id "${rawId}" (not started with agenthub run --team)` };
+  }
+  return { ok: true, runId: rawId, run, cwd: run.cwd, teamId: run.team };
+}
+
+function hasAskInFlight(events: TeamEvent[], runId: string): boolean {
+  const asks = new Set<string>();
+  const answers = new Set<string>();
+  let legacyInFlight = 0;
+  for (const event of events) {
+    if (event.runId !== runId) continue;
+    const askId = (event as TeamEvent & { askId?: unknown }).askId;
+    if (event.kind === 'ask') {
+      if (typeof askId === 'string' && askId) asks.add(askId);
+      else legacyInFlight++;
+    } else if (event.kind === 'answer') {
+      if (typeof askId === 'string' && askId) answers.add(askId);
+      else if (legacyInFlight > 0) legacyInFlight--;
+    }
+  }
+  return [...asks].some((askId) => !answers.has(askId)) || legacyInFlight > 0;
 }
 
 async function handleToolCall(
@@ -345,12 +372,12 @@ async function handleToolCall(
             const role = m.role ? ` (${oneLine(m.role)})` : '';
             const step = m.lastStep ? ` · step: ${oneLine(m.lastStep).slice(0, 120)}` : '';
             const done = m.done ? ` · done: ${oneLine(m.done).slice(0, 120)}` : '';
-            return `- ${m.agent} [${m.runId}]${role}: ${status}${step}${done}`;
+            return `- ${m.agent}${m.runId === runId ? ` [${m.runId}]` : ''}${role}: ${status}${step}${done}`;
           })
         : ['(none)'];
 
       const claimLines = state.claims.length
-        ? state.claims.map((c) => `- ${c.path} — ${c.agent} [${c.runId}]${c.note ? ` (${oneLine(c.note)})` : ''}`)
+        ? state.claims.map((c) => `- ${c.path} — ${c.agent}${c.runId === runId ? ` [${c.runId}]` : ''}${c.note ? ` (${oneLine(c.note)})` : ''}`)
         : ['(none)'];
 
       const prefix = [
@@ -506,6 +533,9 @@ async function handleToolCall(
       }
       const targetAgent = args.agent.trim();
       const task = args.task;
+      if (hasAskInFlight(readEvents(cwd, teamId), runId)) {
+        return toolError(`run "${runId}" already has an ask_agent call in flight`);
+      }
 
       const depth = run.depth ?? 0;
       const maxDepth = run.maxDepth ?? DEFAULT_MAX_DEPTH;
@@ -538,10 +568,11 @@ async function handleToolCall(
       const syncMsRaw = env.AGENTHUB_ASK_SYNC_MS ? Number(env.AGENTHUB_ASK_SYNC_MS) : DEFAULT_ASK_SYNC_MS;
       const syncMs = Number.isFinite(syncMsRaw) && syncMsRaw > 0 ? syncMsRaw : DEFAULT_ASK_SYNC_MS;
 
+      const askId = randomUUID();
       appendEvent(cwd, {
         teamId, runId, agent: run.agent, kind: 'ask',
-        to: targetAgent, text: task, ts: now,
-      });
+        to: targetAgent, text: task, askId, ts: now,
+      } as Parameters<typeof appendEvent>[1]);
 
       const runAgentFn = deps.runAgent ?? defaultRunAgent;
       const runPromise = runAgentFn({
@@ -559,25 +590,23 @@ async function handleToolCall(
 
       const settledPromise = runPromise.then(
         (res) => {
-          if (res.exitCode !== 3) {
-            appendEvent(cwd, {
-              teamId, runId, agent: run.agent, kind: 'answer',
-              to: targetAgent,
-              ...(res.runId ? { childRunId: res.runId } : {}),
-              text: res.output,
-              ts: nowFn(),
-            });
-          }
+          appendEvent(cwd, {
+            teamId, runId, agent: run.agent, kind: 'answer',
+            to: targetAgent, askId,
+            ...(res.runId ? { childRunId: res.runId } : {}),
+            text: res.output,
+            ts: nowFn(),
+          } as Parameters<typeof appendEvent>[1]);
           return { ok: true as const, res };
         },
         (err) => {
           const message = err instanceof Error ? err.message : String(err);
           appendEvent(cwd, {
             teamId, runId, agent: run.agent, kind: 'answer',
-            to: targetAgent,
+            to: targetAgent, askId,
             text: `error: ${message}`,
             ts: nowFn(),
-          });
+          } as Parameters<typeof appendEvent>[1]);
           return { ok: false as const, error: message };
         },
       );

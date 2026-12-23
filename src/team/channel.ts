@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { claudeProjectDirName, dataDir } from '../paths.js';
 import { readRuns } from '../run/store.js';
 
@@ -23,6 +23,7 @@ export interface Member {
 export interface TeamState { teamId: string; members: Member[]; claims: Claim[]; events: TeamEvent[] }
 
 export const TEAM_NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
+export const TEAM_ID_RE = /^[a-z0-9][a-z0-9-]{0,40}-\d{12}(?:-\d+)?$/;
 // Regular-file O_APPEND writes of this size are atomic on Linux local filesystems.
 export const MAX_LINE_BYTES = 16_384;
 export const MAX_TEXT = 4000;
@@ -30,12 +31,25 @@ export const DEFAULT_CLAIM_TTL_MS = 30 * 60_000;
 const REUSE_WINDOW_MS = 6 * 3600_000;
 const TEXT_FIELDS = ['text', 'observation', 'summary', 'before', 'after', 'action'] as const;
 
+export function assertTeamId(id: string): void {
+  if (typeof id !== 'string' || !TEAM_ID_RE.test(id)) {
+    throw new Error(`invalid team id "${id}"`);
+  }
+}
+
 export function teamsDir(cwd: string): string {
   return join(dataDir(), 'teams', claudeProjectDirName(cwd));
 }
 
 export function channelFile(cwd: string, teamId: string): string {
-  return join(teamsDir(cwd), `${teamId}.jsonl`);
+  assertTeamId(teamId);
+  const dir = resolve(teamsDir(cwd));
+  const file = resolve(dir, `${teamId}.jsonl`);
+  const prefix = dir.endsWith(sep) ? dir : `${dir}${sep}`;
+  if (dirname(file) !== dir || !file.startsWith(prefix)) {
+    throw new Error(`invalid team id "${teamId}"`);
+  }
+  return file;
 }
 
 function stamp(now: number): string {
@@ -150,14 +164,15 @@ function instancesOf(cwd: string, name: string): string[] {
   const dir = teamsDir(cwd);
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
-    .filter((f) => f.endsWith('.jsonl') && teamNameOf(f.slice(0, -6)) === name)
+    .filter((f) => f.endsWith('.jsonl'))
     .map((f) => f.slice(0, -6))
+    .filter((id) => TEAM_ID_RE.test(id) && teamNameOf(id) === name)
     .sort();
 }
 
 export function resolveTeam(cwd: string, name: string, opts: { forceNew?: boolean; teamId?: string; now?: number } = {}): string {
   const now = opts.now ?? Date.now();
-  if (opts.teamId) {
+  if (opts.teamId !== undefined) {
     if (!existsSync(channelFile(cwd, opts.teamId))) throw new Error(`unknown team instance "${opts.teamId}"`);
     return opts.teamId;
   }
