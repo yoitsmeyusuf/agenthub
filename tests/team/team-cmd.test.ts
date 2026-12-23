@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { appendEvent, channelFile, resolveTeam, teamState } from '../../src/team/channel.js';
+import { appendRun } from '../../src/run/store.js';
 import { agent, team, type TeamDef } from '../../src/team/define.js';
 import { loadTeamFile } from '../../src/team/load.js';
 import { registerTeamCommands, runTeam } from '../../src/commands/team.js';
@@ -12,14 +13,17 @@ import { registerTeamCommands, runTeam } from '../../src/commands/team.js';
 let dataDir: string;
 let projectDir: string;
 let originalData: string | undefined;
+let originalRunId: string | undefined;
 let originalCwd: string;
 
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'agenthub-team-cmd-data-'));
   projectDir = mkdtempSync(join(tmpdir(), 'agenthub-team-cmd-project-'));
   originalData = process.env.AGENTHUB_DATA;
+  originalRunId = process.env.AGENTHUB_RUN_ID;
   originalCwd = process.cwd();
   process.env.AGENTHUB_DATA = dataDir;
+  delete process.env.AGENTHUB_RUN_ID;
   process.chdir(projectDir);
 });
 
@@ -27,6 +31,8 @@ afterEach(() => {
   process.chdir(originalCwd);
   if (originalData === undefined) delete process.env.AGENTHUB_DATA;
   else process.env.AGENTHUB_DATA = originalData;
+  if (originalRunId === undefined) delete process.env.AGENTHUB_RUN_ID;
+  else process.env.AGENTHUB_RUN_ID = originalRunId;
   rmSync(dataDir, { recursive: true, force: true });
   rmSync(projectDir, { recursive: true, force: true });
   vi.restoreAllMocks();
@@ -122,6 +128,79 @@ describe('runTeam', () => {
 });
 
 describe('team commands', () => {
+  it('tool posts as the member selected by --run-id or AGENTHUB_RUN_ID', async () => {
+    const teamId = resolveTeam(projectDir, 'tool-command', { forceNew: true });
+    const addRun = (runId: string, agentName: string) => {
+      appendRun({
+        runId, ts: Date.now(), cwd: projectDir, agent: agentName, agentType: 'opencode',
+        parentLink: 'none', task: 'test tool command', status: 'running', team: teamId,
+      });
+      appendEvent(projectDir, { teamId, runId, agent: agentName, kind: 'joined', text: 'test member' });
+    };
+    addRun('run_explicit', 'opencode:build');
+    addRun('run_from_env', 'agy:edit');
+
+    const program = new Command();
+    program.exitOverride();
+    registerTeamCommands(program, { env: process.env });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await program.parseAsync([
+      'node', 'agenthub', 'team', 'tool', 'team_post', '{"text":"explicit post"}', '--run-id', 'run_explicit',
+    ]);
+    expect(teamState(projectDir, teamId).events.find((event) => event.text === 'explicit post')).toMatchObject({
+      runId: 'run_explicit', agent: 'opencode:build', kind: 'message', text: 'explicit post',
+    });
+
+    process.env.AGENTHUB_RUN_ID = 'run_from_env';
+    await program.parseAsync(['node', 'agenthub', 'team', 'tool', 'team_post', '{"text":"environment post"}']);
+    expect(teamState(projectDir, teamId).events.find((event) => event.text === 'environment post')).toMatchObject({
+      runId: 'run_from_env', agent: 'agy:edit', kind: 'message', text: 'environment post',
+    });
+
+    await program.parseAsync(['node', 'agenthub', 'team', 'tool', 'team_read', '--run-id', 'run_explicit']);
+    expect(log.mock.calls.at(-1)?.[0]).toContain(`Team: ${teamId}`);
+    expect(log).toHaveBeenCalledTimes(3);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it('tool reports invalid JSON with exit code 2', async () => {
+    const program = new Command();
+    program.exitOverride();
+    registerTeamCommands(program);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await program.parseAsync(['node', 'agenthub', 'team', 'tool', 'team_post', '{invalid']);
+
+    expect(process.exitCode).toBe(2);
+    expect(error.mock.calls.flat().join(' ')).toContain('Invalid JSON arguments');
+  });
+
+  it('tool reports unknown run ids as broker errors with exit code 1', async () => {
+    const program = new Command();
+    program.exitOverride();
+    registerTeamCommands(program);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await program.parseAsync(['node', 'agenthub', 'team', 'tool', 'team_post', '{"text":"not posted"}', '--run-id', 'run_missing']);
+
+    expect(process.exitCode).toBe(1);
+    expect(error.mock.calls.flat().join(' ')).toContain('unknown run_id "run_missing"');
+  });
+
+  it('tool reports unknown tool names as broker errors with exit code 1', async () => {
+    const program = new Command();
+    program.exitOverride();
+    registerTeamCommands(program);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await program.parseAsync(['node', 'agenthub', 'team', 'tool', 'not_a_tool']);
+
+    expect(process.exitCode).toBe(1);
+    expect(error.mock.calls.flat().join(' ')).toContain('unknown tool "not_a_tool"');
+  });
+
   it('post writes as orchestrator and read shows only broadcasts and orchestrator-directed messages', async () => {
     const teamId = resolveTeam(projectDir, 'commands', { forceNew: true });
     appendEvent(projectDir, { teamId, runId: 'r1', agent: 'writer', kind: 'message', to: 'all', text: 'broadcast' });
@@ -132,7 +211,7 @@ describe('team commands', () => {
     registerTeamCommands(program);
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     await program.parseAsync(['node', 'agenthub', 'team', 'post', teamId, 'hello', '--to', 'orchestrator']);
-    const posted = teamState(projectDir, teamId).events.at(-1)!;
+    const posted = teamState(projectDir, teamId).events.find((event) => event.text === 'hello')!;
     expect(posted).toMatchObject({ agent: 'orchestrator', runId: 'orchestrator', kind: 'message', to: 'orchestrator', text: 'hello' });
 
     log.mockClear();

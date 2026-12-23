@@ -555,7 +555,7 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
     } else if (agent.type === 'agy') {
       childSource = 'agy';
       task = appendFileBlocks(task, o.files ?? []);
-      const r = await runChild('agy', buildAgyArgs(agent, task, { readOnly: o.readOnly, continueOf: continueSessionId, team: teamHasTools }), o.cwd, timeoutMs, deps, eventsFile, 'agy');
+      const r = await runChild('agy', buildAgyArgs(agent, task, { readOnly: o.readOnly, continueOf: continueSessionId, team: teamHasTools }), o.cwd, timeoutMs, deps, eventsFile, 'agy', teamId ? { ...process.env, AGENTHUB_RUN_ID: runId } : undefined);
       output = r.output; exitCode = r.exitCode; childSessionId = r.childSessionId; tokens = r.tokens; timedOut = r.timedOut;
       const parsedEmpty = r.parsedResponse === undefined || r.parsedResponse.trim() === '';
       const missingResult = !r.sawResult || parsedEmpty;
@@ -618,6 +618,10 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
   let footerSuffix = '';
   if (teamId) {
     const teamEvents = readEvents(o.cwd, teamId);
+    const teamToolsUnused = teamHasTools && !teamEvents.some((ev) => ev.runId === runId && ev.kind !== 'joined');
+    if (teamToolsUnused) {
+      process.stderr.write(`agenthub: ${o.agent} ekip araçlarını hiç kullanmadı (model MCP araçlarını görmemiş olabilir)\n`);
+    }
     for (const ev of teamEvents) {
       if (ev.ts > lastEventTs) lastEventTs = ev.ts;
     }
@@ -648,6 +652,7 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
     if (orchestratorMessages.length) {
       footerSuffix = ` · ${orchestratorMessages.length} mesaj orchestrator'a (agenthub team read ${teamId})`;
     }
+    if (teamToolsUnused) footerSuffix += ' · ⚠ ekip araçları kullanılmadı';
   }
 
   const footer = `[agenthub run ${runId} · ${o.agent} · ${success ? 'succeeded' : 'failed'}${footerSuffix}]`;

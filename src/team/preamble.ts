@@ -55,6 +55,7 @@ export function buildPreamble(
     lines.push('- Başkasının sahiplendiği dosyaya dokunmadan önce team_post ile ona yaz ve team_read ile yanıta bak (bekleme zorunlu değil).');
     lines.push('- Herkese açık bir arayüzü değiştirince team_interface_change çağır.');
     lines.push('- Her anlamlı adımdan sonra team_step, bitince team_done çağır.');
+    lines.push('- agenthub.team_* MCP araçlarını göremiyorsan aynısını kabuktan çağır: `agenthub team tool <araç> \'<json argümanlar>\'` (ör. `agenthub team tool team_post \'{"text":"..."}\'`); run_id ortamdan alınır, gerekirse `--run-id <senin run_id>` ekle.');
   }
 
   return `${lines.join('\n')}\n---\n`;

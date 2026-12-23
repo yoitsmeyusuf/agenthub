@@ -40,7 +40,7 @@ interface SpawnCall {
 
 function opencodeSpawn(
   calls: SpawnCall[],
-  opts: { text?: string; onRun?: (env?: NodeJS.ProcessEnv) => void } = {},
+  opts: { text?: string; emitOutput?: boolean; onRun?: (env?: NodeJS.ProcessEnv) => void } = {},
 ) {
   return ((command: string, args: string[], spawnOpts: { env?: NodeJS.ProcessEnv }) => {
     calls.push({ command, args, env: spawnOpts.env });
@@ -50,10 +50,12 @@ function opencodeSpawn(
     child.kill = () => true;
     setImmediate(() => {
       opts.onRun?.(spawnOpts.env);
-      child.stdout.write(JSON.stringify({
-        type: 'text', timestamp: 1, sessionID: 'ses_team',
-        part: { type: 'text', text: opts.text ?? 'done output' },
-      }) + '\n');
+      if (opts.emitOutput !== false) {
+        child.stdout.write(JSON.stringify({
+          type: 'text', timestamp: 1, sessionID: 'ses_team',
+          part: { type: 'text', text: opts.text ?? 'done output' },
+        }) + '\n');
+      }
       child.stdout.end();
       setImmediate(() => child.emit('close', 0));
     });
@@ -124,6 +126,49 @@ describe('agenthub run --team', () => {
     expect(events[0]).toMatchObject({ kind: 'joined', runId: result.runId, role: 'auditor' });
     expect(events[1]).toMatchObject({ kind: 'done', runId: result.runId, auto: true, summary: 'audit summary' });
     expect(events[2]).toMatchObject({ kind: 'left', runId: result.runId, status: 'succeeded' });
+  });
+
+  it('warns when a tool-enabled team run records no team events beyond joined', async () => {
+    const stderrChunks: string[] = [];
+    vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      stderrChunks.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+    const calls: SpawnCall[] = [];
+
+    const result = await runAgent(
+      { agent: 'opencode:plan', task: 'inspect module', cwd, readOnly: true, team: 'silent' },
+      { spawn: opencodeSpawn(calls, { emitOutput: false }) },
+    );
+
+    expect(stderrChunks.join('')).toContain('agenthub: opencode:plan ekip araçlarını hiç kullanmadı (model MCP araçlarını görmemiş olabilir)');
+    expect(result.output).toContain('· ⚠ ekip araçları kullanılmadı');
+  });
+
+  it('does not warn when the team run writes an event', async () => {
+    const stderrChunks: string[] = [];
+    vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      stderrChunks.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+    const calls: SpawnCall[] = [];
+
+    const result = await runAgent(
+      { agent: 'opencode:plan', task: 'inspect module', cwd, readOnly: true, team: 'active' },
+      {
+        spawn: opencodeSpawn(calls, {
+          emitOutput: false,
+          onRun: (env) => {
+            const runId = env!.AGENTHUB_RUN_ID!;
+            const teamId = readRuns().find((r) => r.runId === runId)!.team!;
+            appendEvent(cwd, { teamId, runId, agent: 'opencode:plan', kind: 'message', text: 'working' });
+          },
+        }),
+      },
+    );
+
+    expect(stderrChunks.join('')).not.toContain('ekip araçlarını hiç kullanmadı');
+    expect(result.output).not.toContain('· ⚠ ekip araçları kullanılmadı');
   });
 
   it('releases active claims of the run after exit', async () => {
@@ -249,10 +294,24 @@ describe('agenthub run --team', () => {
     );
 
     expect(result.exitCode).toBe(0);
-    expect(stderrChunks.join('')).toBe('');
+    expect(calls[0]!.env!.AGENTHUB_RUN_ID).toBe(result.runId);
+    expect(stderrChunks.join('')).not.toContain('agy: agenthub MCP not registered');
+    expect(stderrChunks.join('')).toContain('ekip araçlarını hiç kullanmadı');
     const prompt = calls[0]!.args.at(-1)!;
     expect(prompt).toContain('team_read');
     expect(prompt).not.toContain('Araçların yok');
+  });
+
+  it('includes the shell fallback only when team tools are available', () => {
+    const state = { teamId: 'demo-202612221930', members: [], claims: [], events: [] };
+    const me = { runId: 'run_me', agent: 'opencode:plan' };
+    const common = { previous: [], managed: [] };
+    const withTools = buildPreamble(state, me, { ...common, hasTools: true });
+    const withoutTools = buildPreamble(state, me, { ...common, hasTools: false });
+
+    expect(withTools).toContain("agenthub team tool <araç> '<json argümanlar>'");
+    expect(withTools).toContain('run_id ortamdan alınır');
+    expect(withoutTools).not.toContain('agenthub team tool');
   });
 
   it('preamble includes at most the last 20 messages and sections in spec order', () => {

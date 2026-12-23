@@ -6,6 +6,7 @@ import type { Command } from 'commander';
 import { appendEvent, channelFile, readEvents, resolveTeam, teamNameOf, teamState, teamsDir, type TeamEvent, type TeamState } from '../team/channel.js';
 import { loadTeamFile } from '../team/load.js';
 import type { TeamDef, TeamMemberDef } from '../team/define.js';
+import { handleRequest, type BrokerDeps } from '../team/mcp.js';
 
 export interface TeamMemberResult {
   agent: string;
@@ -166,8 +167,56 @@ function reportError(error: unknown): void {
   process.exitCode = 2;
 }
 
-export function registerTeamCommands(program: Command): void {
+export function registerTeamCommands(program: Command, brokerDeps: BrokerDeps = {}): void {
   const command = program.command('team').description('Coordinate a team of agents');
+  command.command('tool')
+    .description('Call a team tool (team_read, team_post, team_claim, team_release, team_step, team_interface_change, team_done, ask_agent)')
+    .argument('<name>', 'team tool name')
+    .argument('[json]', 'JSON object arguments')
+    .option('--run-id <id>', 'team member run id (overrides AGENTHUB_RUN_ID)')
+    .action(async (name: string, json: string | undefined, options: { runId?: string }) => {
+      let args: Record<string, unknown> = {};
+      if (json !== undefined) {
+        try {
+          const parsed: unknown = JSON.parse(json);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('JSON arguments must be an object');
+          }
+          args = parsed as Record<string, unknown>;
+        } catch (error) {
+          console.error(`Invalid JSON arguments: ${error instanceof Error ? error.message : String(error)}`);
+          process.exitCode = 2;
+          return;
+        }
+      }
+      if (options.runId) args.run_id = options.runId;
+
+      const response = await handleRequest({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      }, brokerDeps) as {
+        result?: { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
+        error?: { message?: string };
+      } | undefined;
+      if (response?.error) {
+        console.error(response.error.message ?? 'Team tool request failed');
+        process.exitCode = 1;
+        return;
+      }
+      const text = response?.result?.content
+        ?.filter((item) => item.type === 'text')
+        .map((item) => item.text ?? '')
+        .join('\n') ?? '';
+      if (response?.result?.isError) {
+        console.error(text);
+        process.exitCode = 1;
+      } else if (text) {
+        console.log(text);
+      }
+    });
+
   command
     .command('run')
     .argument('[file]', 'team definition file', 'agenthub.team.ts')
