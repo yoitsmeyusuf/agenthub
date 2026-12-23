@@ -40,6 +40,59 @@ agenthub agent list                                        # tanımlı ajanlar, 
 - 10 dakikadan uzun sürebilecek işleri `--bg` ile başlat, `agenthub status`/`result` ile topla.
 - Paralel işler: birden fazla `agenthub run` çağrısını `&` + `wait` ile veya ayrı arka plan
   Bash görevleri olarak başlat. Aynı dosyalara yazan iki ajan çalıştırma.
+- **OpenCode arka plan servisi:** OpenCode modelleri yalnızca OpenCode arka plan servisi
+  çalışırken kullanılabilir (servis kapalıysa `opencode run` "Model unavailable" verir).
+  `agenthub run`, OpenCode ajanı başlatmadan önce servisi kontrol eder ve kapalıysa kendisi
+  başlatır (`opencode service start`).
+
+### Ekipler
+
+İlişkili dosyalar veya ortak arayüzler üzerinde **2 veya daha fazla ajan** paralel
+çalışacaksa `--team <ad>` kullan. Ajanlar ortak kanal üzerinden birbirinin sahiplendiği
+dosyaları (`team_claim`), arayüz değişikliklerini (`team_interface_change`), adımlarını
+(`team_step`) ve bitti özetlerini (`team_done`) görür.
+
+```bash
+# Geçici (ad-hoc) ekip: aynı adla çalışan ajanlar aynı aktif ekip örneğine katılır
+agenthub run --team adapters --role "claude adapter" opencode:build "<görev>"
+agenthub run --team adapters --role "agy adapter"    agy:edit       "<görev>"
+
+# Ekip dosyasından paralel başlatma
+agenthub team run [agenthub.team.ts] [--bg]
+
+# Orkestratör (orchestrator) olarak kanala yazma / okuma / izleme
+agenthub team post <teamId> "<karar veya yönlendirme>" [--to <ajan>]
+agenthub team read <teamId> [--all]
+agenthub team status <teamId|ad>   ·   agenthub team tail <teamId|ad>
+```
+
+Örnek `agenthub.team.ts`:
+
+```ts
+import { team, agent } from 'agenthub/team';
+
+export default team({
+  name: 'adapters',
+  description: 'Okuyucu modülleri',
+  maxDepth: 2,
+  managed: ['opencode:plan', 'agy:pro'], // ask_agent ile çağrılabilecekler
+  members: [
+    agent('opencode:build', { role: 'claude adapter', task: '...', files: ['src/adapters/claude.ts'] }),
+    agent('agy:edit',       { role: 'agy adapter',    task: '...', files: ['src/adapters/agy.ts'] }),
+  ],
+});
+```
+
+- **Dalga sonu kontrol ve çakışma çözümü:** Her paralel dalgadan sonra mutlaka
+  `agenthub team read <teamId>` (ve gerekirse `agenthub team status <teamId>`) çalıştırıp
+  orkestratöre bırakılan mesajları, arayüz değişikliklerini ve sahiplenme çakışmalarını
+  incele. Çakışmaları alt ajanlara bırakma — orkestratör (Claude) çözer.
+- **MCP kurulumu:**
+  - `agy` ajanlarının ekip MCP araçlarını kullanabilmesi için tek seferlik genel kayıt:
+    `agenthub setup agy` (kaldırmak için `--remove`, yalnızca önizleme için `--dry-run`).
+  - `agenthub run --team` OpenCode'a MCP yapılandırmasını çalıştırma başına otomatik enjekte
+    eder; proje düzeyinde kalıcı `opencode.json` kaydı gerekiyorsa (makineye özgü yol içerir,
+    `.gitignore`'dadır): `agenthub setup opencode [--remove] [--dry-run]`.
 
 ## 1. OpenCode CLI ajanları (`opencode run`, Bash üzerinden — yedek yol)
 

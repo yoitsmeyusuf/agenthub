@@ -3,8 +3,9 @@ import { claudeAdapter } from './claude.js';
 import { opencodeAdapter } from './opencode.js';
 import { agyAdapter } from './agy.js';
 import { apiAdapter } from './api.js';
+import { teamAdapter } from './team.js';
 
-export { claudeAdapter, opencodeAdapter, agyAdapter, apiAdapter };
+export { claudeAdapter, opencodeAdapter, agyAdapter, apiAdapter, teamAdapter };
 
 export function allAdapters(sources?: Source[]): Adapter[] {
   const factories: Array<[Source, () => Adapter]> = [
@@ -12,6 +13,7 @@ export function allAdapters(sources?: Source[]): Adapter[] {
     ['opencode', () => opencodeAdapter()],
     ['agy', () => agyAdapter()],
     ['api', () => apiAdapter()],
+    ['team', () => teamAdapter()],
   ];
   return factories
     .filter(([src]) => !sources || sources.includes(src))

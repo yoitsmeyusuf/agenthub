@@ -6,6 +6,10 @@
   "bin": {
     "agenthub": "dist/cli.js"
   },
+  "exports": {
+    ".": "./dist/cli.js",
+    "./team": "./dist/team/define.js"
+  },
   "engines": {
     "node": ">=24"
   },

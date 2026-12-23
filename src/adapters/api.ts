@@ -19,9 +19,11 @@ export function apiAdapter(): Adapter {
       startedAt: r.ts,
       endedAt: r.endedAt,
       tokens: r.tokens,
-      meta: r.childSource && r.childSessionId
-        ? { childSource: r.childSource, childSessionId: r.childSessionId }
-        : undefined,
+      meta: {
+        ...(r.childSource && r.childSessionId ? { childSource: r.childSource, childSessionId: r.childSessionId } : {}),
+        ...(r.team ? { team: r.team } : {}),
+        ...(r.parentRun ? { parentRun: r.parentRun } : {}),
+      },
     }));
     return sessions.filter((s) => matchesFilter(s, f));
   }

@@ -314,6 +314,29 @@ describe('buildTree', () => {
     expect(tree[0].children[1].viaEvent).toEqual(callEvent);
   });
 
+  it('nests team members and ask_agent children under team and parent run nodes', async () => {
+    const claude = makeSession('claude', 'c-team', { startedAt: 90_000 });
+    const team = makeSession('team', 'teams-b-202612230833', { startedAt: 91_000 });
+    const member = makeSession('api', 'run_member', {
+      parentId: claude.id,
+      linkKind: 'exact',
+      startedAt: 92_000,
+      meta: { team: 'teams-b-202612230833' },
+    });
+    const child = makeSession('api', 'run_child', {
+      startedAt: 93_000,
+      meta: { team: 'teams-b-202612230833', parentRun: 'run_member' },
+    });
+
+    const tree = await buildTree([claude, team, member, child], eventsFrom({}));
+    const claudeRoot = tree.find((n) => n.session.id === 'claude:c-team');
+    expect(claudeRoot).toBeDefined();
+    expect(claudeRoot!.children.map((n) => n.session.id)).toContain('team:teams-b-202612230833');
+    const teamNode = claudeRoot!.children.find((n) => n.session.id === 'team:teams-b-202612230833')!;
+    expect(teamNode.children.map((n) => n.session.id)).toContain('api:run_member');
+    expect(teamNode.children.find((n) => n.session.id === 'api:run_member')!.children.map((n) => n.session.id)).toContain('api:run_child');
+  });
+
   it('sorts roots by startedAt desc, children by startedAt asc, without mutating inputs', async () => {
     const rOld = makeSession('claude', 'old', { startedAt: 10_000 });
     const rNew = makeSession('claude', 'new', { startedAt: 50_000 });

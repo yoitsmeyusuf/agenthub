@@ -19,6 +19,8 @@ export function registerRunCommands(program: Command): void {
     .option('--role <text>', 'role in the team')
     .option('--parent-run <runId>', 'parent run for ask_agent')
     .option('--depth <n>', 'ask_agent nesting depth')
+    .option('--managed <agent>', 'agent the team may ask_agent (repeatable)', (value: string, previous: string[] = []) => [...previous, value])
+    .option('--max-depth <n>', 'max ask_agent depth for this team member')
     .option('--_runId <runId>', 'internal background run id', '')
     .action(async (agentName: string, task: string, opts: any) => {
       const options: RunOptions = {
@@ -36,6 +38,8 @@ export function registerRunCommands(program: Command): void {
         role: opts.role,
         parentRun: opts.parentRun,
         depth: opts.depth !== undefined ? Number(opts.depth) : undefined,
+        managed: opts.managed,
+        maxDepth: opts.maxDepth !== undefined ? Number(opts.maxDepth) : undefined,
       };
       const result = opts.bg && !opts._runId
         ? startBackground(options)

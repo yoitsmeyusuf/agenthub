@@ -11,6 +11,7 @@ export interface WatchOptions {
   plain?: boolean;
   source?: Source;
   intervalMs?: number;
+  teamOnly?: boolean;
 }
 
 export interface WatchItem {

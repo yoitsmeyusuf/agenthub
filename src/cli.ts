@@ -9,6 +9,8 @@ import { registerWatchCommand } from './commands/watch.js';
 import { registerTmuxCommand } from './commands/tmux.js';
 import { registerSyncCommand } from './commands/sync.js';
 import { registerMcpCommand } from './commands/mcp.js';
+import { registerTeamCommands } from './commands/team.js';
+import { registerSetupCommand } from './commands/setup.js';
 
 const pkg = createRequire(import.meta.url)('../package.json') as { version: string };
 
@@ -26,6 +28,8 @@ export function buildProgram(): Command {
   registerSyncCommand(program);
   registerTmuxCommand(program);
   registerMcpCommand(program);
+  registerTeamCommands(program);
+  registerSetupCommand(program);
   return program;
 }
 

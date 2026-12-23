@@ -1,4 +1,4 @@
-export type Source = 'claude' | 'opencode' | 'agy' | 'api';
+export type Source = 'claude' | 'opencode' | 'agy' | 'api' | 'team';
 export type LinkKind = 'exact' | 'inferred' | 'none';
 
 export interface Session {
@@ -19,7 +19,7 @@ export interface Session {
   meta?: Record<string, unknown>;
 }
 
-export type EventKind = 'user_msg' | 'assistant_msg' | 'tool_call' | 'tool_result' | 'delegation' | 'error';
+export type EventKind = 'user_msg' | 'assistant_msg' | 'tool_call' | 'tool_result' | 'delegation' | 'error' | 'team_msg';
 
 export interface AgentEvent {
   sessionId: string;

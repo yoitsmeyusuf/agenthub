@@ -113,6 +113,52 @@ export async function buildTree(
     childNode.session.linkKind = 'exact';
   }
 
+  // Team visibility: Claude -> team -> member run -> ask_agent child run.
+  // Resolve the team first, then member runs, and only finally parentRun children.
+  const teamNodes = [...nodes.values()].filter((n) => n.session.source === 'team');
+
+  for (const teamNode of teamNodes) {
+    const teamId = teamNode.session.nativeId;
+    const members = apiNodes
+      .filter((n) => n.session.meta?.team === teamId)
+      .sort((a, b) => a.session.startedAt - b.session.startedAt || a.session.id.localeCompare(b.session.id));
+
+    const firstMember = members.find((n) => !n.session.meta?.parentRun);
+    if (firstMember) {
+      const claudeId = firstMember.session.parentId;
+      if (
+        typeof claudeId === 'string' &&
+        nodes.has(claudeId) &&
+        !teamNode.session.parentId &&
+        !createsCycle(claudeId, teamNode.session.id)
+      ) {
+        teamNode.session.parentId = claudeId;
+        teamNode.session.linkKind = 'exact';
+      }
+    }
+
+    for (const member of members) {
+      if (member.session.meta?.parentRun) continue;
+      if (!createsCycle(teamNode.session.id, member.session.id)) {
+        member.session.parentId = teamNode.session.id;
+        member.session.linkKind = 'exact';
+      }
+    }
+  }
+
+  for (const apiNode of apiNodes) {
+    const parentRun = apiNode.session.meta?.parentRun;
+    if (typeof parentRun !== 'string') continue;
+    const parentNode = nodes.get(sessionId('api', parentRun));
+    if (
+      parentNode &&
+      !createsCycle(parentNode.session.id, apiNode.session.id)
+    ) {
+      apiNode.session.parentId = parentNode.session.id;
+      apiNode.session.linkKind = 'exact';
+    }
+  }
+
   // Lazy cached event loader so each Claude session's events are fetched at most once.
   const eventsCache = new Map<string, AgentEvent[]>();
   const getEvents = async (id: string): Promise<AgentEvent[]> => {

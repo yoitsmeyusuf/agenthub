@@ -8,6 +8,7 @@ const SOURCE_COLORS: Record<Source, string> = {
   opencode: '\u001b[34m',
   agy: '\u001b[32m',
   api: '\u001b[35m',
+  team: '\u001b[36m',
 };
 
 export interface RenderOptions {

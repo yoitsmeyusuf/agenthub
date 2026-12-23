@@ -3,12 +3,13 @@ import { Box, Text, useApp, useInput } from 'ink';
 import type { Source } from '../model.js';
 import { startWatch, type WatchItem, type WatchOptions } from '../commands/watch.js';
 
-const SOURCES: Array<Source | 'all'> = ['all', 'claude', 'opencode', 'agy', 'api'];
+const SOURCES: Array<Source | 'all'> = ['all', 'claude', 'opencode', 'agy', 'api', 'team'];
 const SOURCE_COLORS: Record<Source, string> = {
   claude: '#D97757',
   opencode: 'blue',
   agy: 'green',
   api: 'magenta',
+  team: 'cyan',
 };
 
 export function WatchApp({ opts }: { opts: WatchOptions }): React.JSX.Element {
@@ -21,6 +22,7 @@ export function WatchApp({ opts }: { opts: WatchOptions }): React.JSX.Element {
   const [help, setHelp] = useState(false);
   const [detail, setDetail] = useState(false);
   const [selected, setSelected] = useState(-1);
+  const [teamOnly, setTeamOnly] = useState(false);
   const pausedRef = useRef(false);
   const queuedRef = useRef<WatchItem[]>([]);
 
@@ -41,6 +43,7 @@ export function WatchApp({ opts }: { opts: WatchOptions }): React.JSX.Element {
   }, [opts]);
 
   const filtered = items.filter((item) => {
+    if (teamOnly && item.source !== 'team') return false;
     if (sourceFilter !== 'all' && item.source !== sourceFilter) return false;
     if (!showClaudeTools && item.source === 'claude' && (item.kind === 'tool_call' || item.kind === 'tool_result')) return false;
     return true;
@@ -59,6 +62,9 @@ export function WatchApp({ opts }: { opts: WatchOptions }): React.JSX.Element {
       setSelected(-1);
     } else if (input === 'c') {
       setShowClaudeTools((current) => !current);
+    } else if (input === 't') {
+      setTeamOnly((current) => !current);
+      setSelected(-1);
     } else if (input === 'p') {
       const nextPaused = !pausedRef.current;
       pausedRef.current = nextPaused;
@@ -86,7 +92,7 @@ export function WatchApp({ opts }: { opts: WatchOptions }): React.JSX.Element {
     return (
       <Box flexDirection="column">
         <Text bold>agenthub watch — help</Text>
-        <Text>↑/↓ scroll · Enter event details · f cycle source · c toggle Claude tool calls</Text>
+        <Text>↑/↓ scroll · Enter event details · f cycle source · c toggle Claude tool calls · t team events only</Text>
         <Text>p pause/resume · ? close help · q quit</Text>
         <Text dimColor>Press ? or Esc to return.</Text>
       </Box>
@@ -115,7 +121,7 @@ export function WatchApp({ opts }: { opts: WatchOptions }): React.JSX.Element {
         </Box>
       )}
       <Text dimColor>{paused ? 'PAUSED · ' : ''}Warnings: {warningCount}</Text>
-      <Text dimColor>↑/↓ scroll · Enter detail · f source ({sourceFilter}) · c Claude tools ({showClaudeTools ? 'on' : 'off'}) · p pause · ? help · q quit</Text>
+      <Text dimColor>↑/↓ scroll · Enter detail · f source ({sourceFilter}) · c Claude tools ({showClaudeTools ? 'on' : 'off'}) · t team ({teamOnly ? 'only' : 'off'}) · p pause · ? help · q quit</Text>
     </Box>
   );
 }

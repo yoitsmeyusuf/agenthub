@@ -377,6 +377,8 @@ export function startBackground(
   if (o.role) args.push('--role', o.role);
   if (o.parentRun) args.push('--parent-run', o.parentRun);
   if (o.depth !== undefined) args.push('--depth', String(o.depth));
+  for (const m of o.managed ?? []) args.push('--managed', m);
+  if (o.maxDepth !== undefined) args.push('--max-depth', String(o.maxDepth));
   args.push('--_runId', runId);
 
   const spawner = deps?.spawn ?? spawn;

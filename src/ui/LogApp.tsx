@@ -14,12 +14,13 @@ export interface LogAppProps {
   interactive?: boolean;
 }
 
-const SOURCE_CYCLE: Array<Source | undefined> = [undefined, 'claude', 'opencode', 'agy', 'api'];
+const SOURCE_CYCLE: Array<Source | undefined> = [undefined, 'claude', 'opencode', 'agy', 'api', 'team'];
 const SOURCE_HEX: Record<Source, string> = {
   claude: '#D97757',
   opencode: 'blue',
   agy: 'green',
   api: 'magenta',
+  team: 'cyan',
 };
 const HINTS = '↑/↓ select · Enter bodies · f source · c claude tools · / search · q quit';
 
