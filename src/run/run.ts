@@ -40,6 +40,8 @@ export interface RunDeps {
   spawn?: typeof import('node:child_process').spawn;
   spawnSync?: typeof import('node:child_process').spawnSync;
   checkAgyMcp?: () => boolean;
+  /** Make sure the OpenCode background service runs (models only work through it). */
+  ensureOpencodeService?: () => void;
   fetch?: typeof fetch;
   now?: () => number;
 }
@@ -139,13 +141,28 @@ function opencodeTeamEnv(runId: string): NodeJS.ProcessEnv {
     command: [process.execPath, cliJs, 'mcp'],
     environment: { AGENTHUB_RUN_ID: runId },
   };
-  const oldMcp = config.mcp;
-  config = { ...config, mcp: {
-    ...(oldMcp && typeof oldMcp === 'object' && !Array.isArray(oldMcp) ? oldMcp as Record<string, unknown> : {}),
-    agenthub: mcp,
-  } };
+  // OpenCode v2 config shape: mcp.servers.<name> (as written by `opencode mcp add`).
+  const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+  const oldMcp = isObj(config.mcp) ? config.mcp : {};
+  const oldServers = isObj(oldMcp.servers) ? oldMcp.servers : {};
+  config = { ...config, mcp: { ...oldMcp, servers: { ...oldServers, agenthub: mcp } } };
   env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
   return env;
+}
+
+/**
+ * `opencode run` without the background service starts a private server in which
+ * no model is available ("Model unavailable"). Start the service if it is not up.
+ */
+export function ensureOpencodeService(sync: typeof spawnSync = spawnSync): void {
+  try {
+    const st = sync('opencode', ['service', 'status'], { encoding: 'utf8', timeout: 15000 });
+    if (st.status === 0 && /https?:\/\//.test(String(st.stdout ?? ''))) return;
+    process.stderr.write('agenthub: OpenCode service not running; starting it (opencode service start)\n');
+    sync('opencode', ['service', 'start'], { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch {
+    // opencode missing or failing: the run itself will report the error.
+  }
 }
 
 interface ChildResult {
@@ -519,6 +536,7 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
 
   try {
     if (agent.type === 'opencode') {
+      (deps.ensureOpencodeService ?? (deps.spawn ? () => {} : ensureOpencodeService))();
       childSource = 'opencode';
       if (o.files?.length) {
         const argsBase = buildOpencodeArgs(agent, task, runId, { readOnly: o.readOnly, continueOf: continueSessionId });

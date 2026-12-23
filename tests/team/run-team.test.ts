@@ -105,9 +105,9 @@ describe('agenthub run --team', () => {
     const config = JSON.parse(calls[0]!.env!.OPENCODE_CONFIG_CONTENT!);
     expect(config.theme).toBe('x');
     expect(config.mcp.existing.command).toEqual(['old']);
-    expect(config.mcp.agenthub.type).toBe('local');
-    expect(config.mcp.agenthub.command[2]).toBe('mcp');
-    expect(config.mcp.agenthub.environment).toEqual({ AGENTHUB_RUN_ID: result.runId });
+    expect(config.mcp.servers.agenthub.type).toBe('local');
+    expect(config.mcp.servers.agenthub.command[2]).toBe('mcp');
+    expect(config.mcp.servers.agenthub.environment).toEqual({ AGENTHUB_RUN_ID: result.runId });
   });
 
   it('writes joined, auto done (auto:true), left in exact order', async () => {
@@ -352,5 +352,24 @@ describe('buildAgyArgs team mode', () => {
     expect(JSON.parse(args[i + 1])).toEqual({ permissions: { allow: ['mcp(agenthub/*)'] } });
     expect(args[args.indexOf('-p') + 1]).toContain('agenthub team MCP tools');
     expect(buildAgyArgs(agent, 'görev', {})).not.toContain('--settings');
+  });
+});
+
+describe('ensureOpencodeService', () => {
+  it('does nothing when the service reports its URL', async () => {
+    const { ensureOpencodeService } = await import('../../src/run/run.js');
+    const calls: string[][] = [];
+    const sync = ((cmd: string, args: string[]) => { calls.push(args); return { status: 0, stdout: 'http://127.0.0.1:4000\n' }; }) as any;
+    ensureOpencodeService(sync);
+    expect(calls).toEqual([['service', 'status']]);
+  });
+  it('starts the service when it is not running', async () => {
+    const { ensureOpencodeService } = await import('../../src/run/run.js');
+    const calls: string[][] = [];
+    const sync = ((cmd: string, args: string[]) => { calls.push(args); return { status: 1, stdout: '' }; }) as any;
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    ensureOpencodeService(sync);
+    err.mockRestore();
+    expect(calls).toEqual([['service', 'status'], ['service', 'start']]);
   });
 });
