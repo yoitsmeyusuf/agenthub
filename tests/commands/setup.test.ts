@@ -113,16 +113,60 @@ describe('agenthub setup agy', () => {
     expect(spawnSync).toHaveBeenCalledWith('agy', ['mcp', 'list'], { encoding: 'utf8' });
   });
 
-  it('runs agy mcp remove agenthub on --remove', async () => {
-    const { program, out, err, spawnSync } = makeProgram();
+  it('uses only a successful stdout agenthub row when checking agy mcp list', async () => {
+    const spawnSync = vi.fn<SetupSpawnSync>((_cmd, args) => args[1] === 'list'
+      ? { status: 0, stdout: 'No servers registered\n', stderr: 'agenthub is mentioned in a warning\n' }
+      : { status: 0, stdout: '' });
+    const { program, out, err } = makeProgram({ spawnSync });
+
+    await program.parseAsync(['node', 'agenthub', 'setup', 'agy']);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(err).toEqual([]);
+    expect(out[0]).toBe('agy mcp add agenthub /usr/bin/node /opt/agenthub/dist/cli.js mcp');
+    expect(spawnSync).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not continue registering when agy mcp list fails', async () => {
+    const spawnSync = vi.fn<SetupSpawnSync>(() => ({ status: 2, stderr: 'list failed' }));
+    const { program, err } = makeProgram({ spawnSync });
+
+    await program.parseAsync(['node', 'agenthub', 'setup', 'agy']);
+
+    expect(process.exitCode).toBe(1);
+    expect(err).toEqual(['list failed']);
+    expect(spawnSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs agy mcp remove only when the listed agenthub command is ours', async () => {
+    const spawnSync = vi.fn<SetupSpawnSync>((_cmd, args) => args[1] === 'list'
+      ? { status: 0, stdout: 'agenthub  /usr/bin/node /opt/agenthub/dist/cli.js mcp\n' }
+      : { status: 0, stdout: '' });
+    const { program, out, err } = makeProgram({ spawnSync });
 
     await program.parseAsync(['node', 'agenthub', 'setup', 'agy', '--remove']);
 
     expect(process.exitCode).toBeUndefined();
     expect(err).toEqual([]);
     expect(out).toEqual(['agy mcp remove agenthub']);
+    expect(spawnSync).toHaveBeenCalledTimes(2);
+    expect(spawnSync).toHaveBeenNthCalledWith(1, 'agy', ['mcp', 'list'], { encoding: 'utf8' });
+    expect(spawnSync).toHaveBeenNthCalledWith(2, 'agy', ['mcp', 'remove', 'agenthub'], { encoding: 'utf8' });
+  });
+
+  it('leaves an agy agenthub entry unchanged when it was not created by setup', async () => {
+    const spawnSync = vi.fn<SetupSpawnSync>(() => ({
+      status: 0,
+      stdout: 'other-agent  /usr/bin/node /opt/agenthub/dist/cli.js mcp\nagenthub  /usr/bin/node /usr/local/bin/custom.js mcp\n',
+    }));
+    const { program, out, err } = makeProgram({ spawnSync });
+
+    await program.parseAsync(['node', 'agenthub', 'setup', 'agy', '--remove']);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(err).toEqual([]);
+    expect(out).toEqual(['not created by agenthub setup; left unchanged']);
     expect(spawnSync).toHaveBeenCalledTimes(1);
-    expect(spawnSync).toHaveBeenCalledWith('agy', ['mcp', 'remove', 'agenthub'], { encoding: 'utf8' });
   });
 
   it('prints command and executes nothing on --dry-run (add and remove)', async () => {
@@ -274,6 +318,36 @@ describe('agenthub setup opencode', () => {
         },
       },
     });
+  });
+
+  it('removes empty mcp/servers containers and deletes a completely empty config', async () => {
+    const configPath = join(cwd, 'opencode.json');
+    writeFileSync(configPath, JSON.stringify({
+      mcp: { servers: { agenthub: { type: 'local', command: ['/usr/bin/node', '/opt/agenthub/dist/cli.js', 'mcp'] } } },
+    }), 'utf8');
+    const { program, err } = makeProgram();
+
+    await program.parseAsync(['node', 'agenthub', 'setup', 'opencode', '--remove']);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(err).toEqual([]);
+    expect(existsSync(configPath)).toBe(false);
+  });
+
+  it('leaves opencode entries with a different command unchanged', async () => {
+    const configPath = join(cwd, 'opencode.json');
+    const original = JSON.stringify({
+      mcp: { servers: { agenthub: { type: 'local', command: ['/usr/bin/node', '/custom/cli.js', 'mcp'] } } },
+    });
+    writeFileSync(configPath, original, 'utf8');
+    const { program, out, err } = makeProgram();
+
+    await program.parseAsync(['node', 'agenthub', 'setup', 'opencode', '--remove']);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(err).toEqual([]);
+    expect(out).toEqual(['not created by agenthub setup; left unchanged']);
+    expect(readFileSync(configPath, 'utf8')).toBe(original);
   });
 
   it('handles --remove cleanly when opencode.json does not exist or lacks agenthub', async () => {

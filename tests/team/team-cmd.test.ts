@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +10,7 @@ import { appendRun } from '../../src/run/store.js';
 import { agent, team, type TeamDef } from '../../src/team/define.js';
 import { loadTeamFile } from '../../src/team/load.js';
 import { registerTeamCommands, runTeam } from '../../src/commands/team.js';
+import { parseSources } from '../../src/commands/log.js';
 
 let dataDir: string;
 let projectDir: string;
@@ -76,28 +78,63 @@ describe('team definitions and loader', () => {
     writeFileSync(path, `export default { name: 'fixture', members: [{ agent: 'opencode:plan', task: 'inspect' }] };\n`);
     await expect(loadTeamFile(path)).resolves.toMatchObject({ name: 'fixture', members: [{ agent: 'opencode:plan', task: 'inspect' }] });
   });
+
+  it('resolves agenthub/team imports in a team file from another project directory', () => {
+    const path = join(projectDir, 'agenthub.team.ts');
+    writeFileSync(path, `import { team, agent } from 'agenthub/team';\nexport default team({ name: 'aliased', members: [agent('opencode:plan', { task: 'inspect' })] });\n`);
+    const loadPath = new URL('../../src/team/load.ts', import.meta.url).href;
+    const sourcePath = new URL('../../src/', import.meta.url).href;
+    const script = `
+      import { registerHooks } from 'node:module';
+      import { existsSync } from 'node:fs';
+      import { fileURLToPath } from 'node:url';
+      registerHooks({ resolve(specifier, context, nextResolve) {
+        if (specifier.endsWith('.js') && context.parentURL?.startsWith(${JSON.stringify(sourcePath)})) {
+          const tsUrl = new URL(specifier.slice(0, -3) + '.ts', context.parentURL);
+          if (existsSync(fileURLToPath(tsUrl))) return { url: tsUrl.href, shortCircuit: true };
+        }
+        return nextResolve(specifier, context);
+      }});
+      const { loadTeamFile } = await import(${JSON.stringify(loadPath)});
+      console.log(JSON.stringify(await loadTeamFile(${JSON.stringify(path)})));
+    `;
+    const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+    expect(JSON.parse(output)).toMatchObject({
+      name: 'aliased',
+      members: [{ agent: 'opencode:plan', task: 'inspect' }],
+    });
+  });
 });
 
 describe('runTeam', () => {
   it('spawns one child per member with team options and summarizes skips and conflicts', async () => {
     let teamId = '';
+    const activeRunIds: string[] = [];
+    let eventTs = 1_800_000_000_000;
+    const pushEvent = (event: Parameters<typeof appendEvent>[1]) => appendEvent(projectDir, { ...event, ts: eventTs++ });
     const spawn = fakeSpawn((args) => {
       const idIndex = args.indexOf('--team-id');
       teamId = args[idIndex + 1]!;
+      const runIdIndex = args.indexOf('--_runId');
+      const runId = args[runIdIndex + 1]!;
+      activeRunIds.push(runId);
       const agentName = args[2]!;
-      const runId = `run_${agentName}`;
       const roleIndex = args.indexOf('--role');
-      appendEvent(projectDir, {
+      pushEvent({
         teamId, runId, agent: agentName, kind: 'joined',
         role: roleIndex >= 0 ? args[roleIndex + 1] : undefined,
         text: args.at(-1),
       });
+      const path = agentName === 'opencode:build' ? './src/shared.ts' : 'src/shared.ts';
+      pushEvent({ teamId, runId, agent: agentName, kind: 'claim', paths: [path] });
       if (agentName === 'opencode:build') {
-        appendEvent(projectDir, { teamId, runId, agent: agentName, kind: 'claim', paths: ['src/shared.ts'] });
-        appendEvent(projectDir, { teamId, runId, agent: agentName, kind: 'done', summary: 'writer done', followUps: ['check integration'] });
+        pushEvent({ teamId, runId, agent: agentName, kind: 'done', summary: 'writer done', followUps: ['check integration'] });
       } else {
-        appendEvent(projectDir, { teamId, runId, agent: agentName, kind: 'claim', paths: ['src/shared.ts'] });
-        appendEvent(projectDir, { teamId, runId, agent: agentName, kind: 'message', to: 'orchestrator', text: 'needs attention' });
+        pushEvent({ teamId, runId, agent: agentName, kind: 'message', to: 'orchestrator', text: 'needs attention' });
+        for (const [memberRunId, memberAgent] of [[activeRunIds[0]!, 'opencode:build'], [runId, agentName]] as const) {
+          pushEvent({ teamId, runId: memberRunId, agent: memberAgent, kind: 'release', paths: ['src/shared.ts'] });
+          pushEvent({ teamId, runId: memberRunId, agent: memberAgent, kind: 'left', status: 'succeeded' });
+        }
       }
     }, [0, 3]);
 
@@ -107,10 +144,11 @@ describe('runTeam', () => {
     const firstArgs = spawn.mock.calls[0]![1] as string[];
     expect(firstArgs).toEqual([
       '/agenthub/dist/cli.js', 'run', 'opencode:build', '--team-id', teamId,
-      '--role', 'writer', '--read-only', '--file', 'src/a.ts', '--managed', 'agy:pro', '--max-depth', '2', 'write it',
+      '--_runId', activeRunIds[0], '--role', 'writer', '--read-only', '--file', 'src/a.ts', '--managed', 'agy:pro', '--max-depth', '2', 'write it',
     ]);
     const secondArgs = spawn.mock.calls[1]![1] as string[];
     expect(secondArgs).toContain('180000');
+    expect(secondArgs).toContain(activeRunIds[1]);
     expect(result.members.map((member) => member.status)).toEqual(['succeeded', 'skipped']);
     expect(result.members[0]?.summary).toBe('writer done');
     expect(result.conflicts).toEqual([{ path: 'src/shared.ts', agents: ['agy:edit', 'opencode:build'] }]);
@@ -128,6 +166,10 @@ describe('runTeam', () => {
 });
 
 describe('team commands', () => {
+  it('accepts team as a log source', () => {
+    expect(parseSources('team')).toEqual(['team']);
+  });
+
   it('tool posts as the member selected by --run-id or AGENTHUB_RUN_ID', async () => {
     const teamId = resolveTeam(projectDir, 'tool-command', { forceNew: true });
     const addRun = (runId: string, agentName: string) => {

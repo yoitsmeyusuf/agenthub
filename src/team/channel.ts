@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, futimesSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { claudeProjectDirName, dataDir } from '../paths.js';
 import { readRuns } from '../run/store.js';
@@ -29,6 +29,7 @@ export const MAX_LINE_BYTES = 16_384;
 export const MAX_TEXT = 4000;
 export const DEFAULT_CLAIM_TTL_MS = 30 * 60_000;
 const REUSE_WINDOW_MS = 6 * 3600_000;
+const FRESH_EMPTY_WINDOW_MS = 60_000;
 const TEXT_FIELDS = ['text', 'observation', 'summary', 'before', 'after', 'action'] as const;
 
 export function assertTeamId(id: string): void {
@@ -103,9 +104,9 @@ export function appendEvent(cwd: string, e: Omit<TeamEvent, 'id' | 'ts'> & { ts?
   const ts = e.ts ?? Date.now();
   const ev = { ...e, ts, id: newEventId(ts) } as TeamEvent;
   const file = channelFile(cwd, ev.teamId);
-  mkdirSync(dirname(file), { recursive: true });
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const line = serializeEvent(ev);
-  appendFileSync(file, line, 'utf8'); // single O_APPEND write → line-atomic across processes
+  appendFileSync(file, line, { encoding: 'utf8', mode: 0o600 }); // single O_APPEND write → line-atomic across processes
   return JSON.parse(line) as TeamEvent;
 }
 
@@ -123,10 +124,9 @@ export function readEvents(cwd: string, teamId: string, sinceId?: string): TeamE
       if (typeof ev.id === 'string' && typeof ev.kind === 'string') out.push(ev);
     } catch { /* skip corrupt line */ }
   }
-  out.sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
   if (!sinceId) return out;
   const i = out.findIndex((ev) => ev.id === sinceId);
-  return i < 0 ? out.filter((ev) => ev.id > sinceId) : out.slice(i + 1);
+  return i < 0 ? out : out.slice(i + 1);
 }
 
 export function teamState(cwd: string, teamId: string, now = Date.now()): TeamState {
@@ -170,6 +170,27 @@ function instancesOf(cwd: string, name: string): string[] {
     .sort();
 }
 
+function isOpenChannel(cwd: string, id: string, now: number): boolean {
+  const file = channelFile(cwd, id);
+  let mtimeMs: number;
+  try {
+    mtimeMs = statSync(file).mtimeMs;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  }
+  const st = teamState(cwd, id, now);
+  if (st.members.some((m) => !m.leftAt)) {
+    const last = st.events.at(-1)?.ts ?? mtimeMs;
+    return now - last <= REUSE_WINDOW_MS;
+  }
+  if (!st.events.some((e) => e.kind === 'left')) {
+    const created = st.events[0]?.ts ?? mtimeMs;
+    return now - created <= FRESH_EMPTY_WINDOW_MS;
+  }
+  return false;
+}
+
 export function resolveTeam(cwd: string, name: string, opts: { forceNew?: boolean; teamId?: string; now?: number } = {}): string {
   const now = opts.now ?? Date.now();
   if (opts.teamId !== undefined) {
@@ -179,17 +200,33 @@ export function resolveTeam(cwd: string, name: string, opts: { forceNew?: boolea
   if (!TEAM_NAME_RE.test(name)) throw new Error(`invalid team name "${name}" (use a-z, 0-9, -)`);
   if (!opts.forceNew) {
     for (const id of instancesOf(cwd, name).reverse()) {
-      const st = teamState(cwd, id, now);
-      const last = st.events.at(-1)?.ts ?? statSync(channelFile(cwd, id)).mtimeMs;
-      const open = st.members.some((m) => !m.leftAt);
-      if (open && now - last <= REUSE_WINDOW_MS) return id;
+      if (isOpenChannel(cwd, id, now)) return id;
     }
   }
-  let id = newTeamId(name, now);
-  for (let i = 2; existsSync(channelFile(cwd, id)); i++) id = `${newTeamId(name, now)}-${i}`;
-  mkdirSync(teamsDir(cwd), { recursive: true });
-  appendFileSync(channelFile(cwd, id), '', 'utf8');
-  return id;
+  mkdirSync(teamsDir(cwd), { recursive: true, mode: 0o700 });
+  const base = newTeamId(name, now);
+  for (let i = 1; ; i++) {
+    const id = i === 1 ? base : `${base}-${i}`;
+    const file = channelFile(cwd, id);
+    try {
+      const fd = openSync(file, 'wx', 0o600);
+      try {
+        if (opts.now !== undefined) {
+          const t = new Date(now);
+          futimesSync(fd, t, t);
+        }
+      } finally {
+        closeSync(fd);
+      }
+      return id;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        if (!opts.forceNew && isOpenChannel(cwd, id, now)) return id;
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 /** `done` summaries of the most recent earlier instance of the same team name. */

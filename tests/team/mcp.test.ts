@@ -1,11 +1,13 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleRequest, serveStdio, type BrokerDeps } from '../../src/team/mcp.js';
-import { appendEvent, readEvents } from '../../src/team/channel.js';
-import { appendRun, type RunRecord } from '../../src/run/store.js';
+import { runAgent } from '../../src/run/run.js';
+import { appendEvent, readEvents, teamsDir } from '../../src/team/channel.js';
+import { appendRun, readRuns, type RunRecord } from '../../src/run/store.js';
 
 const savedEnv = { ...process.env };
 const cwd = '/proj/mcp-test';
@@ -206,13 +208,80 @@ describe('team MCP broker', () => {
     expect(resultText(secondCall)).toContain('run "run_single_ask" already has an ask_agent call in flight');
     expect(runAgent).toHaveBeenCalledTimes(1);
 
-    finishRun({ runId: 'child_run', exitCode: 0, output: 'first result' });
-    await firstCall;
-    const events = readEvents(cwd, teamId).filter((event) => event.runId === 'run_single_ask');
-    const ask = events.find((event) => event.kind === 'ask') as (typeof events)[number] & { askId?: string };
+    finishRun({ runId: 'child_run', exitCode: 0, output: 'first result sk-1234567890abcdef' });
+    const firstResponse = await firstCall;
+    expect(resultText(firstResponse)).toBe('first result [REDACTED]');
+    const events = readEvents(cwd, teamId);
+    const ask = events.find((event) => event.kind === 'ask' && event.runId === 'run_single_ask') as (typeof events)[number] & { askId?: string };
     const answer = events.find((event) => event.kind === 'answer') as (typeof events)[number] & { askId?: string };
     expect(ask.askId).toBeTruthy();
     expect(answer.askId).toBe(ask.askId);
+    expect(answer).toMatchObject({
+      runId: 'child_run', agent: 'agy:flash', to: 'opencode:build', text: 'first result [REDACTED]',
+    });
+  });
+
+  it('shows a completed answer after ask_agent first returned pending', async () => {
+    addMember('run_pending_ask', 'opencode:build');
+    let finishRun!: (value: { runId: string; exitCode: 0; output: string }) => void;
+    const brokerDeps = deps(vi.fn(() => new Promise<{ runId: string; exitCode: 0; output: string }>((resolve) => {
+      finishRun = resolve;
+    })));
+    brokerDeps.env = { ...process.env, AGENTHUB_ASK_SYNC_MS: '1' };
+
+    const pending = await callTool('ask_agent', {
+      run_id: 'run_pending_ask', agent: 'agy:flash', task: 'return later',
+    }, brokerDeps);
+    expect(resultText(pending)).toContain('"pending":true');
+
+    finishRun({ runId: 'child_pending', exitCode: 0, output: 'delayed answer' });
+    await new Promise((resolve) => setImmediate(resolve));
+    const read = await callTool('team_read', { run_id: 'run_pending_ask' }, deps());
+    expect(resultText(read)).toContain('agy:flash answer: delayed answer');
+  });
+
+  it('persists team_read cursors across fresh broker dependencies', async () => {
+    addMember('run_cursor_writer', 'agy:pro');
+    addMember('run_cursor_reader', 'opencode:build');
+    appendEvent(cwd, { teamId, runId: 'run_cursor_writer', agent: 'agy:pro', kind: 'message', text: 'already seen', ts: now + 1 });
+
+    const first = await callTool('team_read', { run_id: 'run_cursor_reader' }, deps());
+    expect(resultText(first)).toContain('already seen');
+    const cursorDir = join(teamsDir(cwd), `${teamId}.cursors`);
+    expect(statSync(cursorDir).mode & 0o777).toBe(0o700);
+    expect(statSync(join(cursorDir, 'run_cursor_reader')).mode & 0o777).toBe(0o600);
+
+    appendEvent(cwd, { teamId, runId: 'run_cursor_writer', agent: 'agy:pro', kind: 'message', text: 'arrived later', ts: now + 2 });
+    const second = await callTool('team_read', { run_id: 'run_cursor_reader' }, deps());
+    expect(resultText(second)).toContain('arrived later');
+    expect(resultText(second)).not.toContain('already seen');
+  });
+
+  it('does not write an automatic done event for a failed team run', async () => {
+    const failingSpawn = (() => {
+      const child = new EventEmitter() as any;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      setImmediate(() => {
+        child.stdout.write(JSON.stringify({
+          type: 'text', timestamp: 1, sessionID: 'ses_failed',
+          part: { type: 'text', text: 'failure output' },
+        }));
+        child.stdout.end();
+        setImmediate(() => child.emit('close', 1));
+      });
+      return child;
+    }) as unknown as typeof import('node:child_process').spawn;
+
+    const result = await runAgent(
+      { agent: 'opencode:plan', task: 'fail deliberately', cwd, readOnly: true, team: 'auto-fail' },
+      { spawn: failingSpawn, ensureOpencodeService: () => {} },
+    );
+    const run = readRuns().find((item) => item.runId === result.runId)!;
+    expect(result.exitCode).toBe(1);
+    expect(run.status).toBe('failed');
+    expect(readEvents(cwd, run.team!).some((event) => event.kind === 'done' && event.auto)).toBe(false);
   });
 
   it('does not ask an ad-hoc team to run a write-capable agent', async () => {

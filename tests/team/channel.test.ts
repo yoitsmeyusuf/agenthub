@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -138,5 +138,63 @@ describe('team channel', () => {
     }
     expect(existsSync(join(tmp, 'runs.jsonl'))).toBe(false);
     expect(existsSync(teamsDir(cwd))).toBe(false);
+  });
+
+  it('reuses a newly created empty channel within 60s before joined is written and increments counter atomically on forceNew', () => {
+    const a = resolveTeam(cwd, 'split', { now: t0 });
+    expect(resolveTeam(cwd, 'split', { now: t0 })).toBe(a);
+    expect(resolveTeam(cwd, 'split', { now: t0 + 30_000 })).toBe(a);
+
+    const stale = resolveTeam(cwd, 'split', { now: t0 + 61_000 });
+    expect(stale).not.toBe(a);
+
+    const f1 = resolveTeam(cwd, 'atomic', { now: t0, forceNew: true });
+    const f2 = resolveTeam(cwd, 'atomic', { now: t0, forceNew: true });
+    expect(f1).toBe('atomic-202612221930');
+    expect(f2).toBe('atomic-202612221930-2');
+  });
+
+  it('preserves file append order in readEvents and teamState regardless of ts or id ordering', () => {
+    const id = resolveTeam(cwd, 'order', { now: t0 });
+    const file = channelFile(cwd, id);
+    const claimEv = {
+      id: 'ev_zzzz', ts: t0, teamId: id, runId: 'run_1', agent: 'a',
+      kind: 'claim' as const, paths: ['src/a.ts'],
+    };
+    const releaseEv = {
+      id: 'ev_aaaa', ts: t0, teamId: id, runId: 'run_1', agent: 'a',
+      kind: 'release' as const, paths: ['src/a.ts'],
+    };
+    const msgAfter = {
+      id: 'ev_0001', ts: t0 - 1, teamId: id, runId: 'run_2', agent: 'b',
+      kind: 'message' as const, text: 'after release',
+    };
+    writeFileSync(
+      file,
+      serializeEvent(claimEv) + serializeEvent(releaseEv) + serializeEvent(msgAfter),
+      'utf8',
+    );
+
+    expect(readEvents(cwd, id).map((e) => e.id)).toEqual(['ev_zzzz', 'ev_aaaa', 'ev_0001']);
+    expect(teamState(cwd, id, t0 + 1).claims).toEqual([]);
+    expect(readEvents(cwd, id, 'ev_zzzz').map((e) => e.id)).toEqual(['ev_aaaa', 'ev_0001']);
+    expect(readEvents(cwd, id, 'ev_aaaa').map((e) => e.id)).toEqual(['ev_0001']);
+  });
+
+  it('creates teams dir with 0o700 and new channel files with 0o600 without changing existing files', () => {
+    const id = resolveTeam(cwd, 'perms', { now: t0 });
+    const dir = teamsDir(cwd);
+    const file = channelFile(cwd, id);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+
+    const directId = newTeamId('perms-direct', t0);
+    const directFile = channelFile(cwd, directId);
+    appendEvent(cwd, { ...base(directId, 'run_1', 'a'), kind: 'message', text: 'hi', ts: t0 });
+    expect(statSync(directFile).mode & 0o777).toBe(0o600);
+
+    chmodSync(directFile, 0o644);
+    appendEvent(cwd, { ...base(directId, 'run_1', 'a'), kind: 'message', text: 'again', ts: t0 + 1 });
+    expect(statSync(directFile).mode & 0o777).toBe(0o644);
   });
 });

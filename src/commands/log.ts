@@ -20,7 +20,7 @@ export interface LogData {
   warnings: string[];
 }
 
-const VALID_SOURCES: Source[] = ['claude', 'opencode', 'agy', 'api'];
+const VALID_SOURCES: Source[] = ['claude', 'opencode', 'agy', 'api', 'team'];
 
 export function parseSources(value?: string | string[]): Source[] | undefined {
   if (!value) return undefined;

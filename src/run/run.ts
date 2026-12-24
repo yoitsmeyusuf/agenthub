@@ -9,6 +9,7 @@ import { appendRun, countRuns, newRunId, readRuns, type RunRecord } from './stor
 import { appendFileBlocks, buildAgyArgs, buildOpencodeArgs } from './runners.js';
 import { appendEvent, channelFile, previousDone, readEvents, resolveTeam, TEAM_NAME_RE, teamNameOf, teamState } from '../team/channel.js';
 import { buildPreamble } from '../team/preamble.js';
+import { redactSecrets } from '../team/redact.js';
 
 export interface RunOptions {
   agent: string;
@@ -690,10 +691,10 @@ export async function runAgent(o: RunOptions, deps: RunDeps = {}): Promise<RunRe
       return lastEventTs;
     };
     const explicitDone = teamEvents.some((e) => e.kind === 'done' && e.runId === runId);
-    if (!explicitDone) {
+    if (success && !explicitDone) {
       appendEvent(o.cwd, {
         teamId, runId, agent: o.agent, kind: 'done',
-        summary: output.slice(0, 1000), auto: true, ts: nextEventTs(),
+        summary: redactSecrets(output).slice(0, 1000), auto: true, ts: nextEventTs(),
       });
     }
     const state = teamState(o.cwd, teamId, endedAt);

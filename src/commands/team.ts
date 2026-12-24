@@ -3,6 +3,7 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { Command } from 'commander';
+import { newRunId } from '../run/store.js';
 import { TEAM_ID_RE, appendEvent, channelFile, readEvents, resolveTeam, teamNameOf, teamState, teamsDir, type TeamEvent, type TeamState } from '../team/channel.js';
 import { loadTeamFile } from '../team/load.js';
 import type { TeamDef, TeamMemberDef } from '../team/define.js';
@@ -32,8 +33,8 @@ export interface RunTeamDeps {
   now?: () => number;
 }
 
-function childArgs(member: TeamMemberDef, teamId: string, def: TeamDef): string[] {
-  const args = [process.argv[1] ?? 'agenthub', 'run', member.agent, '--team-id', teamId];
+function childArgs(member: TeamMemberDef, teamId: string, def: TeamDef, runId: string): string[] {
+  const args = [process.argv[1] ?? 'agenthub', 'run', member.agent, '--team-id', teamId, '--_runId', runId];
   if (member.role) args.push('--role', member.role);
   if (member.readOnly) args.push('--read-only');
   for (const file of member.files ?? []) args.push('--file', file);
@@ -62,12 +63,13 @@ function runOne(
   member: TeamMemberDef,
   teamId: string,
   def: TeamDef,
+  runId: string,
   cwd: string,
   deps: RunTeamDeps,
 ): ChildProcess {
   const spawn = deps.spawn ?? nodeSpawn;
   const entry = deps.cliPath ?? process.argv[1] ?? 'agenthub';
-  const args = childArgs(member, teamId, def);
+  const args = childArgs(member, teamId, def, runId);
   // Child argv[0] is the CLI entry because this is a Node ESM application.
   args[0] = entry;
   const options: SpawnOptions = deps.background
@@ -76,23 +78,45 @@ function runOne(
   return spawn(process.execPath, args, options);
 }
 
-function summarizeTeam(teamId: string, state: TeamState, members: TeamMemberDef[], exits: number[]): TeamRunResult {
+function findConflicts(events: TeamEvent[]): Array<{ path: string; agents: string[] }> {
+  const active = new Map<string, Map<string, string>>();
+  const conflicts = new Map<string, Set<string>>();
+  const normalizePath = (path: string) => path.replace(/^(?:\.\/)+/, '');
+
+  for (const event of events) {
+    if (event.kind === 'claim') {
+      for (const rawPath of event.paths ?? []) {
+        const path = normalizePath(rawPath);
+        const holders = active.get(path) ?? new Map<string, string>();
+        holders.set(event.runId, event.agent);
+        active.set(path, holders);
+        if (holders.size > 1) {
+          const agents = conflicts.get(path) ?? new Set<string>();
+          for (const agent of holders.values()) agents.add(agent);
+          conflicts.set(path, agents);
+        }
+      }
+    } else if (event.kind === 'release') {
+      for (const rawPath of event.paths ?? []) active.get(normalizePath(rawPath))?.delete(event.runId);
+    } else if (event.kind === 'left') {
+      for (const holders of active.values()) holders.delete(event.runId);
+    }
+  }
+
+  return [...conflicts.entries()]
+    .map(([path, agents]) => ({ path, agents: [...agents].sort() }));
+}
+
+function summarizeTeam(teamId: string, state: TeamState, members: TeamMemberDef[], runIds: string[], exits: number[]): TeamRunResult {
   const results = members.map((member, index): TeamMemberResult => {
-    const joined = state.members.find((m) => m.agent === member.agent && m.role === member.role && m.task === member.task);
-    const done = joined && state.events.filter((e) => e.kind === 'done' && e.runId === joined.runId).at(-1);
+    const runId = runIds[index]!;
+    const joined = state.members.find((m) => m.runId === runId);
+    const done = state.events.filter((e) => e.kind === 'done' && e.runId === runId).at(-1);
     const code = exits[index];
     const status = code === 3 ? 'skipped' : code === 0 ? 'succeeded' : 'failed';
     return { agent: member.agent, role: member.role, status, summary: done?.summary ?? joined?.done };
   });
-  const paths = new Map<string, Map<string, string>>();
-  for (const claim of state.claims) {
-    const membersForPath = paths.get(claim.path) ?? new Map<string, string>();
-    membersForPath.set(claim.runId, claim.agent);
-    paths.set(claim.path, membersForPath);
-  }
-  const conflicts = [...paths.entries()]
-    .filter(([, membersForPath]) => membersForPath.size > 1)
-    .map(([path, membersForPath]) => ({ path, agents: [...membersForPath.values()].sort() }));
+  const conflicts = findConflicts(state.events);
   const followUps = state.events
     .filter((e) => e.kind === 'done')
     .flatMap((e) => e.followUps ?? []);
@@ -103,13 +127,14 @@ function summarizeTeam(teamId: string, state: TeamState, members: TeamMemberDef[
 /** Resolve and start every member as a separate `agenthub run` process. */
 export async function runTeam(def: TeamDef, cwd: string, deps: RunTeamDeps = {}): Promise<TeamRunResult> {
   const teamId = resolveTeam(cwd, def.name, { forceNew: true, now: deps.now?.() });
-  const children = def.members.map((member) => runOne(member, teamId, def, cwd, deps));
+  const runIds = def.members.map(() => newRunId());
+  const children = def.members.map((member, index) => runOne(member, teamId, def, runIds[index]!, cwd, deps));
   if (deps.background) {
     for (const child of children) child.unref?.();
     return { teamId, members: def.members.map((m) => ({ agent: m.agent, role: m.role, status: 'succeeded' })), conflicts: [], followUps: [], orchestratorMessages: [] };
   }
   const exits = await Promise.all(children.map(waitForChild));
-  return summarizeTeam(teamId, teamState(cwd, teamId), def.members, exits);
+  return summarizeTeam(teamId, teamState(cwd, teamId), def.members, runIds, exits);
 }
 
 function latestTeamId(cwd: string, value: string): string {

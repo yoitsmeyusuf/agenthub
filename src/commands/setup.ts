@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Command } from 'commander';
@@ -75,6 +75,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+function isOurCommand(command: unknown, execPath: string, cliPath: string): boolean {
+  return Array.isArray(command)
+    && command.length === 3
+    && command[0] === execPath
+    && command[1] === cliPath
+    && command[2] === 'mcp';
+}
+
+function agyAgenthubRow(stdout: string): string | undefined {
+  const row = stdout.split(/\r?\n/).find((line) => /^\s*agenthub\s/m.test(line));
+  return row?.replace(/^\s*agenthub\s+/, '').trim();
+}
+
 interface OpencodeConfigRead {
   exists: boolean;
   data?: Record<string, unknown>;
@@ -112,9 +125,35 @@ export function setupAgy(opts: SetupOptions = {}, deps: SetupDeps = {}): number 
 
   if (opts.remove) {
     const args = agyRemoveArgs();
-    stdout(formatCommand('agy', args));
-    if (opts.dryRun) return 0;
+    if (opts.dryRun) {
+      stdout(formatCommand('agy', args));
+      return 0;
+    }
 
+    const list = run('agy', ['mcp', 'list'], { encoding: 'utf8' });
+    if (isMissingBinaryError(list.error)) {
+      stderr('agy not found in PATH');
+      return 2;
+    }
+    if (list.error) {
+      stderr(list.error.message);
+      return 1;
+    }
+    if (list.status !== 0) {
+      stderr(textOf(list.stderr).trim() || textOf(list.stdout).trim() || `agy mcp list exited with code ${list.status}`);
+      return 1;
+    }
+    const rowCommand = agyAgenthubRow(textOf(list.stdout));
+    if (rowCommand === undefined) {
+      stdout('not registered');
+      return 0;
+    }
+    if (rowCommand !== formatCommand(execPath, [cliPath, 'mcp'])) {
+      stdout('not created by agenthub setup; left unchanged');
+      return 0;
+    }
+
+    stdout(formatCommand('agy', args));
     const res = run('agy', args, { encoding: 'utf8' });
     if (isMissingBinaryError(res.error)) {
       stderr('agy not found in PATH');
@@ -149,8 +188,11 @@ export function setupAgy(opts: SetupOptions = {}, deps: SetupDeps = {}): number 
     stderr(list.error.message);
     return 1;
   }
-  const listed = `${textOf(list.stdout)}\n${textOf(list.stderr)}`;
-  if (list.status === 0 && /\bagenthub\b/.test(listed)) {
+  if (list.status !== 0) {
+    stderr(textOf(list.stderr).trim() || textOf(list.stdout).trim() || `agy mcp list exited with code ${list.status}`);
+    return 1;
+  }
+  if (agyAgenthubRow(textOf(list.stdout)) !== undefined) {
     stdout('already registered');
     return 0;
   }
@@ -207,15 +249,21 @@ export function setupOpencode(opts: SetupOptions = {}, deps: SetupDeps = {}): nu
 
     const mcp = cfg.data!.mcp as Record<string, unknown>;
     const servers = { ...(mcp.servers as Record<string, unknown>) };
+    if (!isOurCommand(isRecord(servers.agenthub) ? servers.agenthub.command : undefined, execPath, cliPath)) {
+      stdout('not created by agenthub setup; left unchanged');
+      return 0;
+    }
+
     delete servers.agenthub;
-    const next: Record<string, unknown> = {
-      ...cfg.data!,
-      mcp: {
-        ...mcp,
-        servers,
-      },
-    };
-    writeFileSync(configPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+    const next: Record<string, unknown> = { ...cfg.data! };
+    const nextMcp: Record<string, unknown> = { ...mcp };
+    if (Object.keys(servers).length > 0) nextMcp.servers = servers;
+    else delete nextMcp.servers;
+    if (Object.keys(nextMcp).length > 0) next.mcp = nextMcp;
+    else delete next.mcp;
+
+    if (Object.keys(next).length === 0) unlinkSync(configPath);
+    else writeFileSync(configPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
     stdout(`Removed mcp.servers.agenthub from ${configPath}`);
     return 0;
   }

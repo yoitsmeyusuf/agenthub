@@ -1,18 +1,21 @@
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { getAgent, type AgentDef } from '../agents/registry.js';
 import { runAgent as defaultRunAgent } from '../run/run.js';
 import { readRuns, type RunRecord } from '../run/store.js';
 import {
   appendEvent,
-  channelFile,
   DEFAULT_CLAIM_TTL_MS,
   readEvents,
   teamNameOf,
   teamState,
+  teamsDir,
   type TeamEvent,
 } from './channel.js';
+import { redactSecrets } from './redact.js';
 
 export interface BrokerDeps {
   now?: () => number;
@@ -51,8 +54,24 @@ const SERVER_VERSION = (() => {
   }
 })();
 
-// Per-process read cursor keyed by "<channelFile>\0<runId>" so separate runs/channels never collide.
-const readCursors = new Map<string, string>();
+function readCursor(cwd: string, teamId: string, runId: string): string | undefined {
+  try {
+    const cursorFile = join(teamsDir(cwd), `${teamId}.cursors`, runId);
+    const cursor = readFileSync(cursorFile, 'utf8').trim();
+    return cursor || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeCursor(cwd: string, teamId: string, runId: string, eventId: string): void {
+  const cursorDir = join(teamsDir(cwd), `${teamId}.cursors`);
+  mkdirSync(cursorDir, { recursive: true, mode: 0o700 });
+  chmodSync(cursorDir, 0o700);
+  const cursorFile = join(cursorDir, runId);
+  writeFileSync(cursorFile, eventId, { encoding: 'utf8', mode: 0o600 });
+  chmodSync(cursorFile, 0o600);
+}
 
 const RUN_ID_PROP = {
   type: 'string',
@@ -320,14 +339,13 @@ function hasAskInFlight(events: TeamEvent[], runId: string): boolean {
   const answers = new Set<string>();
   let legacyInFlight = 0;
   for (const event of events) {
-    if (event.runId !== runId) continue;
     const askId = (event as TeamEvent & { askId?: unknown }).askId;
-    if (event.kind === 'ask') {
+    if (event.kind === 'ask' && event.runId === runId) {
       if (typeof askId === 'string' && askId) asks.add(askId);
       else legacyInFlight++;
     } else if (event.kind === 'answer') {
       if (typeof askId === 'string' && askId) answers.add(askId);
-      else if (legacyInFlight > 0) legacyInFlight--;
+      else if (event.runId === runId && legacyInFlight > 0) legacyInFlight--;
     }
   }
   return [...asks].some((askId) => !answers.has(askId)) || legacyInFlight > 0;
@@ -355,16 +373,24 @@ async function handleToolCall(
 
   switch (name) {
     case 'team_read': {
-      const cursorKey = `${channelFile(cwd, teamId)}\0${runId}`;
       const explicitSince = typeof args.since === 'string' && args.since.trim() ? args.since.trim() : undefined;
-      const sinceId = explicitSince ?? readCursors.get(cursorKey);
+      const sinceId = explicitSince ?? readCursor(cwd, teamId, runId);
 
       const state = teamState(cwd, teamId, now);
       const newEvents = readEvents(cwd, teamId, sinceId);
       const lastEvent = newEvents.at(-1) ?? (!sinceId ? state.events.at(-1) : undefined);
-      if (lastEvent) readCursors.set(cursorKey, lastEvent.id);
+      if (lastEvent) writeCursor(cwd, teamId, runId, lastEvent.id);
 
-      const visibleEvents = newEvents.filter((e) => e.runId !== runId);
+      const ownAskIds = new Set(state.events
+        .filter((e) => e.kind === 'ask' && e.runId === runId)
+        .map((e) => (e as TeamEvent & { askId?: string }).askId)
+        .filter((askId): askId is string => Boolean(askId)));
+      const visibleEvents = newEvents.filter((e) => {
+        const ownAnswer = e.kind === 'answer' && (
+          e.to === run.agent || ownAskIds.has((e as TeamEvent & { askId?: string }).askId ?? '')
+        );
+        return e.runId !== runId || ownAnswer;
+      });
 
       const memberLines = state.members.length
         ? state.members.map((m) => {
@@ -591,10 +617,10 @@ async function handleToolCall(
       const settledPromise = runPromise.then(
         (res) => {
           appendEvent(cwd, {
-            teamId, runId, agent: run.agent, kind: 'answer',
-            to: targetAgent, askId,
+            teamId, runId: res.runId || `ask:${askId}`, agent: targetAgent, kind: 'answer',
+            to: run.agent, askId,
             ...(res.runId ? { childRunId: res.runId } : {}),
-            text: res.output,
+            text: redactSecrets(res.output),
             ts: nowFn(),
           } as Parameters<typeof appendEvent>[1]);
           return { ok: true as const, res };
@@ -602,9 +628,9 @@ async function handleToolCall(
         (err) => {
           const message = err instanceof Error ? err.message : String(err);
           appendEvent(cwd, {
-            teamId, runId, agent: run.agent, kind: 'answer',
-            to: targetAgent, askId,
-            text: `error: ${message}`,
+            teamId, runId: `ask:${askId}`, agent: targetAgent, kind: 'answer',
+            to: run.agent, askId,
+            text: redactSecrets(`error: ${message}`),
             ts: nowFn(),
           } as Parameters<typeof appendEvent>[1]);
           return { ok: false as const, error: message };
@@ -633,12 +659,12 @@ async function handleToolCall(
 
       const { res } = winner;
       if (res.exitCode === 3) {
-        return toolError(res.output || `limit reached for "${targetAgent}"`);
+        return toolError(redactSecrets(res.output || `limit reached for "${targetAgent}"`));
       }
       if (res.exitCode !== 0) {
-        return toolError(res.output || `agent "${targetAgent}" failed (exit ${res.exitCode})`);
+        return toolError(redactSecrets(res.output || `agent "${targetAgent}" failed (exit ${res.exitCode})`));
       }
-      return toolOk(res.output);
+      return toolOk(redactSecrets(res.output));
     }
 
     default:
